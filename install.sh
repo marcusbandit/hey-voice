@@ -90,13 +90,19 @@ done
 
 # ---- packages ----
 need=""
-TOOLS="jq:jq curl:curl pw-record:PIPEWIRE pactl:PACTL wl-copy:wl-clipboard wtype:wtype notify-send:NOTIFY"
-for pair in $TOOLS; do
+for pair in jq:jq curl:curl pw-record:PIPEWIRE pactl:PACTL wl-copy:wl-clipboard wtype:wtype notify-send:NOTIFY; do
     have "${pair%%:*}" || need="$need ${pair#*:}"
 done
-if [ "$APP$INDICATOR" != 00 ] && have pacman && ! pacman -Q libadwaita gtk4-layer-shell >/dev/null 2>&1; then
-    need="$need libadwaita gtk4-layer-shell"
-fi
+# lacks_libs: whether a program is about to be put here that could not start.
+lacks_libs() {
+    [ "$APP$INDICATOR" != 00 ] || return 1
+    if [ -d prebuilt ]; then
+        ldd prebuilt/* 2>/dev/null | grep -q "not found"
+    else
+        have pacman && ! pacman -Q libadwaita gtk4-layer-shell >/dev/null 2>&1
+    fi
+}
+if lacks_libs; then need="$need LIBADWAITA LAYERSHELL"; fi
 # Building them takes the headers, which the others package apart.
 if [ "$APP$INDICATOR" != 00 ] && [ ! -d prebuilt ] && have cargo && ! have pacman &&
     ! { have pkg-config && pkg-config --exists gtk4 libadwaita-1 gtk4-layer-shell-0; }; then
@@ -104,11 +110,11 @@ if [ "$APP$INDICATOR" != 00 ] && [ ! -d prebuilt ] && have cargo && ! have pacma
 fi
 if [ -n "$need" ]; then
     if have pacman; then
-        with="sudo pacman -S --needed"; names="s/PIPEWIRE/pipewire-audio/;s/PACTL/libpulse/;s/NOTIFY/libnotify/"
+        with="sudo pacman -S --needed"; names="s/PIPEWIRE/pipewire-audio/;s/PACTL/libpulse/;s/NOTIFY/libnotify/;s/LIBADWAITA/libadwaita/;s/LAYERSHELL/gtk4-layer-shell/"
     elif have dnf; then
-        with="sudo dnf install"; names="s/PIPEWIRE/pipewire-utils/;s/PACTL/pulseaudio-utils/;s/NOTIFY/libnotify/;s/HEADERS/gcc pkgconf gtk4-devel libadwaita-devel gtk4-layer-shell-devel/"
+        with="sudo dnf install"; names="s/PIPEWIRE/pipewire-utils/;s/PACTL/pulseaudio-utils/;s/NOTIFY/libnotify/;s/LIBADWAITA/libadwaita/;s/LAYERSHELL/gtk4-layer-shell/;s/HEADERS/gcc pkgconf gtk4-devel libadwaita-devel gtk4-layer-shell-devel/"
     elif have apt-get; then
-        with="sudo apt-get install"; names="s/PIPEWIRE/pipewire-bin/;s/PACTL/pulseaudio-utils/;s/NOTIFY/libnotify-bin/;s/HEADERS/gcc pkg-config libgtk-4-dev libadwaita-1-dev libgtk4-layer-shell-dev/"
+        with="sudo apt-get install"; names="s/PIPEWIRE/pipewire-bin/;s/PACTL/pulseaudio-utils/;s/NOTIFY/libnotify-bin/;s/LIBADWAITA/libadwaita-1-0/;s/LAYERSHELL/libgtk4-layer-shell0/;s/HEADERS/gcc pkg-config libgtk-4-dev libadwaita-1-dev libgtk4-layer-shell-dev/"
     else
         die "install these first:$need"
     fi
@@ -118,10 +124,13 @@ if [ -n "$need" ]; then
     [ "$YES" = 1 ] && with="$with $(have pacman && echo --noconfirm || echo -y)"
     # shellcheck disable=SC2086 # words on purpose
     $with $need
-    # Distributions move programs between packages.
-    for pair in $TOOLS; do
-        have "${pair%%:*}" || die "${pair%%:*} is still missing, install the package that has it and run this again"
+    # Distributions move programs between packages. Dictation needs these.
+    missing=""
+    for tool in jq curl pw-record pactl wl-copy; do
+        have "$tool" || missing="$missing $tool"
     done
+    [ -z "$missing" ] || die "still missing:$missing. Install the packages that have them and run this again"
+    if lacks_libs; then die "GTK 4.16, libadwaita 1.7 or gtk4-layer-shell is still missing. --no-app --no-indicator goes without"; fi
 fi
 if ! have uv && [ ! -x "$BIN/uv" ]; then
     step "uv runs the Python parts, and is missing"
