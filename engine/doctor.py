@@ -39,7 +39,7 @@ def status():
 
 
 def main():
-    for tool, package in (("uv", "uv"), ("jq", "jq"), ("curl", "curl"), ("pw-record", "pipewire"),
+    for tool, package in (("uv", "uv"), ("jq", "jq"), ("curl", "curl"), ("pw-record", "pipewire-audio (Arch), pipewire-utils (Fedora) or pipewire-bin (Debian)"),
                           ("pactl", "libpulse or pulseaudio-utils"), ("wl-copy", "wl-clipboard")):
         say(bool(shutil.which(tool)), tool, f"install {package}")
     typing = [t for t in ("wtype", "ydotool") if shutil.which(t)]
