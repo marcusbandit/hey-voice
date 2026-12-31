@@ -23,7 +23,7 @@ from pathlib import Path
 HOME = Path(os.environ["GVOICE_HOME"]).resolve()
 if HOME == (Path.home() / ".local/share/gvoice").resolve():
     sys.exit("this is only for a temporary GVOICE_HOME")
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "engine"))
 import meetings  # noqa: E402
 import scratchpad  # noqa: E402
 

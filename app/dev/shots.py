@@ -164,7 +164,7 @@ def inner(size, steps):
                           "apps": [{"match": "music player", "name": "Music player", "action": "dim", "dim_to": 30}]}}
     (config / "gvoice/settings.json").write_text(json.dumps(settings))
     if tour in ("seen", "new"):
-        (config / "gvoice/app.json").write_text(json.dumps({"tour": 3 if tour == "seen" else 2}))
+        (config / "gvoice/app.json").write_text(json.dumps({"tour": 4 if tour == "seen" else 2}))
     (tmp / "cache").mkdir()
     fonts = Path.home() / ".cache/fontconfig"
     if fonts.is_dir():

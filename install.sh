@@ -193,7 +193,9 @@ program() {
     fi
 }
 if [ "$APP" = 1 ] && program app voice-settings; then
-    install -Dm644 app/voice-settings.desktop "$HOME/.local/share/applications/dk.marcusbandit.Voice.desktop"
+    # The whole path, because a launcher's PATH often lacks ~/.local/bin.
+    mkdir -p "$HOME/.local/share/applications"
+    sed "s|^Exec=.*|Exec=$BIN/voice-settings|" app/voice-settings.desktop > "$HOME/.local/share/applications/dk.marcusbandit.Voice.desktop"
 fi
 if [ "$INDICATOR" = 1 ] && program indicator voice-indicator; then
     cp share/voice-indicator.service "$UNITS/"

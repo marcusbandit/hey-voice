@@ -22,8 +22,8 @@ pub enum Mood {
 
 struct State {
     bars: RefCell<VecDeque<f64>>,
-    /// The loudest since the last bar was closed.
-    now: Cell<f64>,
+    /// The loudest since the last bar was closed. None when nothing came.
+    now: Cell<Option<f64>>,
     since: Cell<f64>,
     mood: Cell<Mood>,
 }
@@ -41,7 +41,7 @@ impl Wave {
     pub fn new() -> Self {
         let state = Rc::new(State {
             bars: RefCell::new(VecDeque::from(vec![0.0; BARS + 1])),
-            now: Cell::new(0.0),
+            now: Cell::new(None),
             since: Cell::new(0.0),
             mood: Cell::new(Mood::Still),
         });
@@ -65,11 +65,12 @@ impl Wave {
 
     pub fn clear(&self) {
         self.state.bars.borrow_mut().iter_mut().for_each(|b| *b = 0.0);
-        self.state.now.set(0.0);
+        self.state.now.set(None);
     }
 
     pub fn push(&self, level: f64) {
-        self.state.now.set(self.state.now.get().max(level.clamp(0.0, 1.0)));
+        let level = level.clamp(0.0, 1.0);
+        self.state.now.set(Some(self.state.now.get().map_or(level, |n| n.max(level))));
     }
 
     pub fn set_mood(&self, mood: Mood) {
@@ -90,7 +91,9 @@ impl State {
             self.since.set(self.since.get() + PERIOD);
             let mut bars = self.bars.borrow_mut();
             bars.pop_front();
-            bars.push_back(self.now.replace(0.0));
+            // Sound comes in bursts on some systems: a gap between two is not silence.
+            let last = bars.back().copied().unwrap_or(0.0);
+            bars.push_back(self.now.take().unwrap_or(last * 0.8));
         }
     }
 

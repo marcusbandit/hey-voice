@@ -14,7 +14,7 @@ The installer asks before it installs packages or edits a config file. `./instal
 
 | | |
 |---|---|
-| Desktop | Wayland. Hyprland, sway and niri have full support. KDE Plasma needs `ydotool`, and `kdotool` to recognise terminals. GNOME is not supported yet. |
+| Desktop | Wayland. Tested on sway. Hyprland and niri are supported but less tested. KDE Plasma is untested and needs `ydotool`, and `kdotool` to recognise terminals. GNOME is not supported yet. |
 | Sound | PipeWire |
 | Speech model | An NVIDIA card with 4 GB, or a processor with 8 threads and 12 GB of memory, runs `large-v3-turbo`. Anything smaller gets `small`. |
 | Cleanup model | Optional: `ollama` and a graphics card with 6 GB free |
