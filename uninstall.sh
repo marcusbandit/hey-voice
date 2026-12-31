@@ -12,9 +12,11 @@ systemctl --user daemon-reload
 for f in voice voice-daemon; do
     case "$(readlink "$HOME/.local/bin/$f" || true)" in */engine/"$f") rm -f "$HOME/.local/bin/$f" ;; esac
 done
-rm -f "$HOME/.local/bin/voice-settings" "$HOME/.local/bin/voice-indicator" \
-    "$HOME/.local/share/applications/dk.marcusbandit.Voice.desktop" \
-    "$HOME/.local/share/bash-completion/completions/voice" "$HOME/.local/share/zsh/site-functions/_voice"
+# Only what install.sh wrote down as its own.
+LIST="$HOME/.local/share/hey-voice/files"
+if [ -e "$LIST" ]; then
+    while IFS= read -r f; do rm -f "$f"; done < "$LIST"
+fi
 rm -rf "$HOME/.local/share/hey-voice"
 cat <<TXT
 

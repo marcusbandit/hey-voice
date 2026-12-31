@@ -44,6 +44,11 @@ BIN="$HOME/.local/bin"
 HOMEDIR="$HOME/.local/share/hey-voice"
 UNITS="$CONFIG/systemd/user"
 MARK="# Installed by hey-voice."
+APPS="$HOME/.local/share/applications/dk.marcusbandit.Voice.desktop"
+BASHCOMP="$HOME/.local/share/bash-completion/completions/voice"
+ZSHCOMP="$HOME/.local/share/zsh/site-functions/_voice"
+# Every file put outside $HOMEDIR, one per line. uninstall.sh removes these and no others.
+LIST="$HOMEDIR/files"
 
 step() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 die() { printf '%s\n' "install: $*" >&2; exit 1; }
@@ -72,6 +77,16 @@ for f in voice voice-daemon; do
         case "$(readlink "$BIN/$f" || true)" in "$HOMEDIR"/*|"$PWD"/*) ;; *) die "$BIN/$f is not from this installer, move it away first" ;; esac
     fi
 done
+files="$BASHCOMP
+$ZSHCOMP"
+[ "$APP" = 0 ] || files="$files
+$BIN/voice-settings
+$APPS"
+[ "$INDICATOR" = 0 ] || files="$files
+$BIN/voice-indicator"
+printf '%s\n' "$files" | while IFS= read -r f; do
+    if [ -e "$f" ] && ! grep -qxF "$f" "$LIST" 2>/dev/null; then die "$f is not from this installer, move it away first"; fi
+done
 
 # ---- packages ----
 need=""
@@ -88,20 +103,20 @@ if [ "$APP$INDICATOR" != 00 ] && [ ! -d prebuilt ] && have cargo && ! have pacma
 fi
 if [ -n "$need" ]; then
     if have pacman; then
-        put="sudo pacman -S --needed"; names="s/PIPEWIRE/pipewire/;s/PACTL/libpulse/;s/NOTIFY/libnotify/"
+        with="sudo pacman -S --needed"; names="s/PIPEWIRE/pipewire/;s/PACTL/libpulse/;s/NOTIFY/libnotify/"
     elif have dnf; then
-        put="sudo dnf install"; names="s/PIPEWIRE/pipewire-utils/;s/PACTL/pulseaudio-utils/;s/NOTIFY/libnotify/;s/HEADERS/gcc pkgconf gtk4-devel libadwaita-devel gtk4-layer-shell-devel/"
+        with="sudo dnf install"; names="s/PIPEWIRE/pipewire-utils/;s/PACTL/pulseaudio-utils/;s/NOTIFY/libnotify/;s/HEADERS/gcc pkgconf gtk4-devel libadwaita-devel gtk4-layer-shell-devel/"
     elif have apt-get; then
-        put="sudo apt-get install"; names="s/PIPEWIRE/pipewire-bin/;s/PACTL/pulseaudio-utils/;s/NOTIFY/libnotify-bin/;s/HEADERS/gcc pkg-config libgtk-4-dev libadwaita-1-dev libgtk4-layer-shell-dev/"
+        with="sudo apt-get install"; names="s/PIPEWIRE/pipewire-bin/;s/PACTL/pulseaudio-utils/;s/NOTIFY/libnotify-bin/;s/HEADERS/gcc pkg-config libgtk-4-dev libadwaita-1-dev libgtk4-layer-shell-dev/"
     else
         die "install these first:$need"
     fi
     need=$(printf '%s' "$need" | sed "$names")
     step "Missing packages:$need"
-    ask "Install them with '$put'?" || die "install them, then run this again"
-    [ "$YES" = 1 ] && put="$put $(have pacman && echo --noconfirm || echo -y)"
+    ask "Install them with '$with'?" || die "install them, then run this again"
+    [ "$YES" = 1 ] && with="$with $(have pacman && echo --noconfirm || echo -y)"
     # shellcheck disable=SC2086 # words on purpose
-    $put $need
+    $with $need
 fi
 if ! have uv && [ ! -x "$BIN/uv" ]; then
     step "uv runs the Python parts, and is missing"
@@ -113,6 +128,12 @@ PATH="$BIN:$PATH"
 # ---- files ----
 step "Installing"
 mkdir -p "$BIN" "$UNITS" "$CONFIG/gvoice/rules" "$HOMEDIR"
+touch "$LIST"
+# put <mode> <file> <where>: install it and remember that it is ours.
+put() {
+    grep -qxF "$3" "$LIST" || printf '%s\n' "$3" >> "$LIST"
+    install -Dm"$1" "$2" "$3"
+}
 if [ "$LINK" = 1 ]; then
     ENGINE="$PWD/engine"
 else
@@ -126,8 +147,8 @@ ln -sf "$ENGINE/voice" "$BIN/voice"
 ln -sf "$ENGINE/voice-daemon" "$BIN/voice-daemon"
 [ -e "$CONFIG/gvoice/vocabulary" ] || cp share/vocabulary.example "$CONFIG/gvoice/vocabulary"
 cp engine/rules/_template.py "$CONFIG/gvoice/rules/_template.py"
-install -Dm644 share/completions/voice.bash "$HOME/.local/share/bash-completion/completions/voice"
-install -Dm644 share/completions/_voice "$HOME/.local/share/zsh/site-functions/_voice"
+put 644 share/completions/voice.bash "$BASHCOMP"
+put 644 share/completions/_voice "$ZSHCOMP"
 
 # ---- languages ----
 if [ -z "$LANGS" ] && ! jq -e .languages "$CONFIG/gvoice/settings.json" >/dev/null 2>&1; then
@@ -182,14 +203,14 @@ step "Fetching the speech model $MODEL"
 # program <crate> <binary>: a release's own binary, or one built here.
 program() {
     if [ -x "prebuilt/$2" ]; then
-        install -Dm755 "prebuilt/$2" "$BIN/$2"
+        put 755 "prebuilt/$2" "$BIN/$2"
     elif have cargo; then
         step "Building $2"
         if ! (cd "$1" && cargo build --release --locked); then
             echo "$2 did not build. It needs GTK 4.16, libadwaita 1.7 and gtk4-layer-shell with their headers."
             return 1
         fi
-        install -Dm755 "$1/target/release/$2" "$BIN/$2"
+        put 755 "$1/target/release/$2" "$BIN/$2"
     else
         echo "$2 left out: there is no cargo to build it with."
         return 1
@@ -197,8 +218,8 @@ program() {
 }
 if [ "$APP" = 1 ] && program app voice-settings; then
     # The whole path, because a launcher's PATH often lacks ~/.local/bin.
-    mkdir -p "$HOME/.local/share/applications"
-    sed "s|^Exec=.*|Exec=$BIN/voice-settings|" app/voice-settings.desktop > "$HOME/.local/share/applications/dk.marcusbandit.Voice.desktop"
+    put 644 app/voice-settings.desktop "$APPS"
+    sed -i "s|^Exec=.*|Exec=$BIN/voice-settings|" "$APPS"
 fi
 if [ "$INDICATOR" = 1 ] && program indicator voice-indicator; then
     cp share/voice-indicator.service "$UNITS/"

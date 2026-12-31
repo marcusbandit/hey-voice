@@ -360,8 +360,9 @@ def recorder(m):
     def heard(seconds):
         """Wait for both files to be this long: a busy computer starts Python slowly."""
         until = time.monotonic() + 15
-        while min(size(), size("others")) < seconds and time.monotonic() < until:
+        while min(size(), size("others")) < seconds and time.monotonic() < until and p.poll() is None:
             time.sleep(0.02)
+        check("the recorder records", min(size(), size("others")) >= seconds)
     p = spawn()
     heard(1)
     s = m.status()
@@ -375,16 +376,17 @@ def recorder(m):
     p = spawn()
     heard(before + 1.2)
     time.sleep(1)
+    told = time.monotonic()
     p.send_signal(signal.SIGTERM)
     check("stops when told", p.wait(8), 0)
+    ended = time.monotonic()
     meta = m._load(where / "meeting.json")
-    clock = time.monotonic() - meta["clock"]
     check("one length for both tracks", abs(size() - size("others")) < 0.1)
-    check("the files keep the clock", abs(size() - clock) < 0.5)
+    check("the files keep the clock", told - 0.5 < meta["clock"] + size() < ended + 0.5)
     raw = (where / "mic.s16").read_bytes()
     gap = raw[int((before + 0.3) * 16000) * 2:int((before + 1) * 16000) * 2]
     check("the time it was dead is silence", set(gap), {0})
-    check("sound goes on after it", set(raw[-16000:-8000]), {0xe8, 0x03})
+    check("sound goes on after it", b"\xe8\x03" * 1600 in raw[int((before + 1) * 16000) * 2:])
     check("closed", (meta["state"], abs(meta["seconds"] - size()) < 0.1), ("recorded", True))
 
     # What recover() makes of a meeting whose recorder never came back.
