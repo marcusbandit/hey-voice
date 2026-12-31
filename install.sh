@@ -90,7 +90,8 @@ done
 
 # ---- packages ----
 need=""
-for pair in jq:jq curl:curl pw-record:PIPEWIRE pactl:PACTL wl-copy:wl-clipboard wtype:wtype notify-send:NOTIFY; do
+TOOLS="jq:jq curl:curl pw-record:PIPEWIRE pactl:PACTL wl-copy:wl-clipboard wtype:wtype notify-send:NOTIFY"
+for pair in $TOOLS; do
     have "${pair%%:*}" || need="$need ${pair#*:}"
 done
 if [ "$APP$INDICATOR" != 00 ] && have pacman && ! pacman -Q libadwaita gtk4-layer-shell >/dev/null 2>&1; then
@@ -103,7 +104,7 @@ if [ "$APP$INDICATOR" != 00 ] && [ ! -d prebuilt ] && have cargo && ! have pacma
 fi
 if [ -n "$need" ]; then
     if have pacman; then
-        with="sudo pacman -S --needed"; names="s/PIPEWIRE/pipewire/;s/PACTL/libpulse/;s/NOTIFY/libnotify/"
+        with="sudo pacman -S --needed"; names="s/PIPEWIRE/pipewire-audio/;s/PACTL/libpulse/;s/NOTIFY/libnotify/"
     elif have dnf; then
         with="sudo dnf install"; names="s/PIPEWIRE/pipewire-utils/;s/PACTL/pulseaudio-utils/;s/NOTIFY/libnotify/;s/HEADERS/gcc pkgconf gtk4-devel libadwaita-devel gtk4-layer-shell-devel/"
     elif have apt-get; then
@@ -117,6 +118,10 @@ if [ -n "$need" ]; then
     [ "$YES" = 1 ] && with="$with $(have pacman && echo --noconfirm || echo -y)"
     # shellcheck disable=SC2086 # words on purpose
     $with $need
+    # Distributions move programs between packages.
+    for pair in $TOOLS; do
+        have "${pair%%:*}" || die "${pair%%:*} is still missing, install the package that has it and run this again"
+    done
 fi
 if ! have uv && [ ! -x "$BIN/uv" ]; then
     step "uv runs the Python parts, and is missing"
