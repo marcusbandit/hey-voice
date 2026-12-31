@@ -3,7 +3,7 @@
 Dictation for Linux. Press a key, talk, press it again, and the text lands in the window you were using. Speech is recognised on your own computer.
 
 ```bash
-git clone https://github.com/marcusbandit/hey-voice
+curl -L https://github.com/marcusbandit/hey-voice/releases/latest/download/hey-voice-linux-x86_64.tar.gz | tar xz
 cd hey-voice
 ./install.sh
 ```
@@ -18,7 +18,7 @@ The installer asks before it installs packages or edits a config file. `./instal
 | Sound | PipeWire |
 | Speech model | An NVIDIA card with 4 GB, or a processor with 8 threads and 12 GB of memory, runs `large-v3-turbo`. Anything smaller gets `small`. |
 | Cleanup model | Optional: `ollama` and a graphics card with 6 GB free |
-| App and indicator | GTK 4.16, libadwaita 1.7, gtk4-layer-shell, and `cargo` to build them |
+| App and indicator | GTK 4.16, libadwaita 1.7, gtk4-layer-shell, and `cargo` if you install from a clone |
 
 ## What it does
 
