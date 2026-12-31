@@ -1,0 +1,77 @@
+{
+  "api": 2,
+  "id": "voice",
+  "name": "Voice",
+  "about": "Dictation: what music does while you talk, per-app rules, the last transcript",
+  "icon": "mic",
+  "exec": [
+    "python3",
+    "-I",
+    "plugin.py"
+  ],
+  "prefix": [
+    "voice",
+    "dictation"
+  ],
+  "global": {
+    "minLength": 3,
+    "cap": 2
+  },
+  "status": [
+    {
+      "id": "mic",
+      "place": "rail",
+      "title": "Voice",
+      "icon": "mic"
+    }
+  ],
+  "commands": [
+    {
+      "word": "rule",
+      "title": "Give an app its own rule for dictation",
+      "icon": "rule",
+      "arguments": [
+        {
+          "key": "app",
+          "type": "choice",
+          "placeholder": "App",
+          "required": true,
+          "choices": [
+            {
+              "value": "spotify",
+              "title": "Spotify"
+            }
+          ]
+        },
+        {
+          "key": "effect",
+          "type": "choice",
+          "placeholder": "Effect",
+          "required": true,
+          "choices": [
+            {
+              "value": "pause",
+              "title": "Pause"
+            },
+            {
+              "value": "dim",
+              "title": "Dim"
+            },
+            {
+              "value": "mute",
+              "title": "Mute"
+            },
+            {
+              "value": "nothing",
+              "title": "Keep"
+            }
+          ]
+        },
+        {
+          "key": "level",
+          "placeholder": "Dim to %"
+        }
+      ]
+    }
+  ]
+}

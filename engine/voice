@@ -1,0 +1,317 @@
+#!/bin/sh
+# voice: dictation into the focused Wayland window.
+#
+# This is the hot path for the dictation key, so it stays POSIX sh + curl. All it
+# does is poke the daemon over loopback; the daemon owns the microphone, the
+# model and the typing.
+
+set -eu
+
+PORT="${GVOICE_PORT:-8756}"
+SHARE="${GVOICE_HOME:-$HOME/.local/share/gvoice}"
+BASE="http://127.0.0.1:$PORT"
+SERVICE="gvoice.service"
+# Compositors run a key's command with their own PATH, which often lacks ~/.local/bin.
+ME=$(command -v "$0" 2>/dev/null || echo voice)
+ENGINE=$(dirname "$(readlink -f "$ME")")
+# Settings for this machine: which device Whisper runs on, in what precision and
+# which model. systemd reads the same file through EnvironmentFile.
+ENV_FILE="${GVOICE_ENV:-${XDG_CONFIG_HOME:-$HOME/.config}/gvoice/env}"
+
+die() { printf '%s\n' "voice: $*" >&2; exit 1; }
+
+token() {
+    [ -r "$SHARE/token" ] || die "no token yet; is the daemon running? (voice up)"
+    cat "$SHARE/token"
+}
+
+# --max-time keeps a wedged daemon from freezing the keybind on release.
+call() {
+    curl -sf --max-time 3 -H "X-Gvoice-Token: $(token)" "$BASE/$1" 2>/dev/null \
+        || die "daemon not responding on $BASE (try: voice up)"
+}
+
+# Like call(), but reports what the daemon said instead of dying on a 4xx: the
+# answers to "retype" are all normal outcomes, not failures.
+call_soft() {
+    curl -s --max-time 3 -H "X-Gvoice-Token: $(token)" "$BASE/$1" 2>/dev/null \
+        || die "daemon not responding on $BASE (try: voice up)"
+}
+
+usage() {
+    cat <<'EOF'
+voice - dictation, on this computer
+
+  voice key            what the dictation key runs: start listening, or stop and
+                       type. Starts in your first language, and binds ESC and
+                       ALT+SPACE while it listens (Hyprland and sway)
+  voice key stream     the same, but typed as you speak
+  voice key command    the same, but what you say is an instruction
+  voice toggle         start or stop, without touching keys or language
+  voice cycle          next of your languages (ALT+SPACE mid-recording)
+  voice command        start listening for an instruction: with text selected it
+                       changes that text, without it writes something new
+  voice undo           swap the last dictation for the words as heard, and back
+  voice meeting <start|stop|status|list|show|search|ask|...>  record a meeting and
+                       get it written down and summed up (voice meeting --help)
+  voice pad <list|get|create|...>  the scratchpad (voice pad --help)
+  voice rewrite <name> run a saved rewrite, such as Polish, on the selected text
+  voice retype         type the last transcription again;
+                       if the last dictation was cancelled, finish and type that
+  voice restore        finish and type the last cancelled dictation, even if
+                       something else was said after it
+  voice history        list past transcriptions, newest first
+  voice use <id>       make one of them what voice retype types
+  voice drop <id|all>  forget one of them, or all of them
+  voice option <name> <value>  output: auto|type|paste|copy, microphone: default or a device name,
+                       cleanup: none|light|medium|high
+  voice start          begin listening
+  voice stop           stop listening and type what was said
+  voice cancel         stop listening and type nothing; the audio is kept for
+                       voice restore (ESC while recording)
+  voice cancel --from <who>  say who is cancelling, for the log. --from escape is
+                       the ESC bind and only counts after a real Escape press
+  voice status         show engine, model, device and language state
+  voice file <path>    transcribe a 16kHz mono wav and PRINT it (types nothing)
+  voice lang <code>    set language: en, da, ja, ... or auto
+  voice languages <codes>  the languages you speak, the one to start in first
+  voice up             start the background service
+  voice down           stop the background service
+  voice restart        restart the background service
+  voice logs           follow the daemon log
+  voice check          look for what is missing
+EOF
+}
+
+set_lang() {
+    printf 'language: %s\n' "$(call "lang/$1")"
+}
+
+# ESC and ALT+SPACE belong to the dictation only while a recording is live, so
+# they are bound when it starts and let go when it ends. Bound on their own
+# rather than through a submap or mode, because that swallows every other key.
+# A compositor that cannot bind at run time (niri, KDE) goes without: `voice
+# cancel` and `voice cycle` can have keys of their own there.
+desktop() {
+    if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && command -v hyprctl >/dev/null 2>&1; then
+        # Hyprland's Lua configuration takes Lua, the older one takes keywords.
+        if [ "$(hyprctl eval '' 2>/dev/null)" = ok ]; then echo hyprland-lua; else echo hyprland; fi
+    elif [ -n "${SWAYSOCK:-}" ] && command -v swaymsg >/dev/null 2>&1; then
+        echo sway
+    else
+        echo other
+    fi
+}
+
+# The handles live in Lua globals and are removed by themselves: hl.unbind would
+# also take out a bind of the user's own on the same key.
+LUA_FREE='for _, k in ipairs({"voice_cancel_key", "voice_cycle_key"}) do if _G[k] then _G[k]:remove(); _G[k] = nil end end'
+
+release_keys() {
+    case "$(desktop)" in
+        hyprland-lua) hyprctl eval "$LUA_FREE" ;;
+        hyprland) hyprctl --batch "keyword unbind ,ESCAPE ; keyword unbind ALT,SPACE" ;;
+        sway) swaymsg "unbindsym Escape; unbindsym Mod1+space" ;;
+    esac >/dev/null 2>&1 || true
+}
+
+# $1: whether the daemon can cancel, $2: how many languages there are to cycle.
+hold_keys() {
+    cancel=""; cycle=""
+    case "$(desktop)" in
+        hyprland-lua)
+            [ "$1" = true ] && cancel="_G.voice_cancel_key = hl.bind(\"ESCAPE\", hl.dsp.exec_cmd(\"$ME cancel --from escape\"));"
+            [ "$2" -gt 1 ] && cycle="_G.voice_cycle_key = hl.bind(\"ALT + SPACE\", hl.dsp.exec_cmd(\"$ME cycle\"));"
+            # Let go first, so a bind left over from a crash cannot double up.
+            hyprctl eval "$LUA_FREE; $cancel $cycle" ;;
+        hyprland)
+            [ "$1" = true ] && cancel="keyword bind ,ESCAPE,exec,$ME cancel --from escape ;"
+            [ "$2" -gt 1 ] && cycle="keyword bind ALT,SPACE,exec,$ME cycle ;"
+            hyprctl --batch "keyword unbind ,ESCAPE ; keyword unbind ALT,SPACE ; $cancel $cycle" ;;
+        sway)
+            [ "$1" = true ] && swaymsg "bindsym --no-warn Escape exec $ME cancel --from escape"
+            [ "$2" -gt 1 ] && swaymsg "bindsym --no-warn Mod1+space exec $ME cycle" ;;
+    esac >/dev/null 2>&1 || true
+}
+
+key_dance() {
+    state=$(curl -s --max-time 3 -H "X-Gvoice-Token: $(token)" "$BASE/status" 2>/dev/null || true)
+    set -- "${1:-}" $(printf '%s' "$state" | jq -r '.listening, .cancel, (.languages | length)' 2>/dev/null || true)
+    listening="${2:-false}"
+    [ "$listening" = "true" ] || call lang/first >/dev/null
+    case "$1" in
+        stream|command) call "$1" >/dev/null ;;
+        *)              call toggle >/dev/null ;;
+    esac
+    if [ "$listening" = "true" ]; then release_keys; else hold_keys "${3:-false}" "${4:-1}"; fi
+}
+
+settings_file="${GVOICE_SETTINGS:-${XDG_CONFIG_HOME:-$HOME/.config}/gvoice/settings.json}"
+# save <jq filter> [jq arguments]
+save() {
+    filter=$1; shift
+    mkdir -p "$(dirname "$settings_file")"
+    [ -s "$settings_file" ] || echo '{}' > "$settings_file"
+    jq "$filter" "$settings_file" "$@" > "$settings_file.tmp" \
+        && mv "$settings_file.tmp" "$settings_file" || die "could not write $settings_file"
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+    start)   call start   >/dev/null ;;
+    stop)    call stop    >/dev/null ;;
+    cancel)
+        # Every cancel says who asked, so the daemon log can always answer
+        # "what cancelled my dictation". Without --from it names the process
+        # that ran this.
+        by=cli
+        caller=""
+        if [ "${2:-}" = "--from" ] && [ -n "${3:-}" ]; then
+            by=$3
+        else
+            caller="$(ps -o comm= -p "$PPID" 2>/dev/null || true):$PPID"
+        fi
+        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 -G \
+            --data-urlencode "by=$by" --data-urlencode "caller=$caller" \
+            -H "X-Gvoice-Token: $(token)" "$BASE/cancel" 2>/dev/null) || true
+        # 412 is the daemon refusing an ESC that no keyboard pressed (wtype's
+        # first key lands on Escape's keycode): the recording goes on, so its
+        # keys stay bound. Any other answer releases them: a cancel from the
+        # shell's button must not leave ESC or ALT+SPACE bound, and an ESC left
+        # over from a crashed recording heals itself on its first press.
+        if [ "$code" != 412 ]; then
+            release_keys
+        fi
+        case "$code" in
+            200) echo "voice: cancelled (voice restore brings it back)" ;;
+            409) echo "voice: nothing to cancel" ;;
+            412) die "not cancelled: that Escape did not come from a keyboard" ;;
+            404) die "the running daemon has no cancel yet (voice restart loads it)" ;;
+            *)   die "daemon not responding on $BASE (try: voice up)" ;;
+        esac
+        ;;
+    toggle)  call toggle  >/dev/null ;;
+    key)     key_dance "${2:-}" ;;
+    stream)  key_dance stream ;;
+    retype)  call_soft retype ;;
+    restore) call_soft restore ;;
+    status)
+        raw=$(call status)
+        if command -v jq >/dev/null 2>&1; then
+            printf '%s' "$raw" | jq -r '
+                "model     : \(.model)\(if .model_ready then " (loaded)" else " (LOADING)" end)",
+                "device    : \(.device) \(.compute)",
+                "language  : \(.lang) (of \(.languages | join(", ")))",
+                "listening : \(.listening)\(if .streaming then " (streaming)" else "" end)",
+                "last text : \(if (.last_text // "") == "" then "-" else .last_text end)",
+                "cancelled : \(if .restore then "kept, voice restore types it" else "-" end)",
+                "error     : \(.last_error // "none")"'
+        else
+            printf '%s\n' "$raw"
+        fi
+        ;;
+    history)
+        raw=$(call history)
+        if command -v jq >/dev/null 2>&1; then
+            # id first, because the id is what `voice use` wants, and the text
+            # squashed onto one line: a list you scan is worthless if one entry
+            # is a paragraph.
+            printf '%s' "$raw" | jq -r '.[] | "\(.id)  \(.text | gsub("\\s+"; " ") | .[0:100])"'
+        else
+            printf '%s\n' "$raw"
+        fi
+        ;;
+    command) key_dance command ;;
+    undo)    printf 'voice: %s\n' "$(call_soft undo)" ;;
+    rewrite)
+        [ $# -ge 2 ] || die "usage: voice rewrite <name>"
+        printf 'voice: %s\n' "$(call_soft "rewrite/$(printf '%s' "$2" | jq -sRr @uri)")"
+        ;;
+    use)
+        [ $# -ge 2 ] || die "usage: voice use <id>"
+        call "history/use/$2" >/dev/null
+        echo "voice: loaded (voice retype types it)"
+        ;;
+    drop)
+        [ $# -ge 2 ] || die "usage: voice drop <id|all>"
+        if [ "$2" = "all" ]; then
+            if [ "$(call_soft history/clear)" = "cleared" ]; then
+                echo "voice: dropped all"
+                exit 0
+            fi
+            history_file="${GVOICE_HOME:-$HOME/.local/share/gvoice}/history.json"
+            count=0
+            for id in $(jq -r '.[].id' "$history_file" 2>/dev/null); do
+                call "history/drop/$id" >/dev/null && count=$((count + 1))
+            done
+            echo "voice: dropped $count"
+            exit 0
+        fi
+        call "history/drop/$2" >/dev/null
+        echo "voice: dropped"
+        ;;
+    file)
+        # Run a wav that is already on disk through the daemon and print what
+        # came back. It types nothing and never touches the microphone, so it is
+        # safe to run while someone else is using the screen; it exists to check
+        # that the model, device and vocabulary are what you think they are.
+        # --max-time covers a whole transcription rather than a poke.
+        [ $# -ge 2 ] || die "usage: voice file <path/to/16k-mono.wav>"
+        target=$(realpath "$2" 2>/dev/null) || die "no such file: $2"
+        curl -sf --max-time 300 -H "X-Gvoice-Token: $(token)" "$BASE/file/$target" \
+            || die "transcription failed (is the daemon up, and is the wav 16kHz mono s16?)"
+        ;;
+    option)
+        [ $# -eq 3 ] || die "usage: voice option <output|microphone|cleanup> <value>"
+        case "$2" in
+            output) case "$3" in auto|type|paste|copy) ;; *) die "output is auto, type, paste or copy" ;; esac ;;
+            microphone) ;;
+            cleanup) case "$3" in none|light|medium|high) ;; *) die "cleanup is none, light, medium or high" ;; esac ;;
+            *) die "unknown option: $2" ;;
+        esac
+        filter='.[$k] = $v'
+        [ "$2" = "cleanup" ] && filter='.cleanup.level = $v'
+        save "$filter" --arg k "$2" --arg v "$3"
+        echo "voice: $2 = $3"
+        ;;
+    lang)
+        [ $# -ge 2 ] || die "usage: voice lang <code>"
+        set_lang "$2"
+        ;;
+    cycle)   set_lang next ;;
+    languages)
+        shift
+        if [ $# -gt 0 ]; then
+            for code in "$@"; do
+                case "$code" in *[!a-z]*|?|????*) die "not a language code: $code (en, da, ja, ...)" ;; esac
+            done
+            save '.languages = $ARGS.positional' --args "$@"
+        fi
+        jq -r '.languages // ["en"] | join(" ")' "$settings_file" 2>/dev/null || echo en
+        ;;
+    check)   exec python3 "$ENGINE/doctor.py" ;;
+    phase)
+        # Force the indicator into a phase, to look at it without dictating.
+        [ $# -ge 2 ] || die "usage: voice phase <idle|listening|processing|typing>"
+        printf 'phase: %s\n' "$(call "phase/$2")"
+        ;;
+    meeting) shift; exec python3 "$ENGINE/meetings.py" "$@" ;;
+    pad)     shift; exec python3 "$ENGINE/scratchpad.py" "$@" ;;
+    up)      systemctl --user start   "$SERVICE"; echo "voice: started" ;;
+    down)    systemctl --user stop    "$SERVICE"; echo "voice: stopped" ;;
+    restart) systemctl --user restart "$SERVICE"; echo "voice: restarted" ;;
+    logs)    journalctl --user -u "$SERVICE" -f -n 50 ;;
+    daemon)
+        # Run the daemon in the foreground with the same environment systemd
+        # would hand it, so debugging by hand cannot silently use different
+        # hardware than the service does.
+        if [ -r "$ENV_FILE" ]; then
+            set -a
+            . "$ENV_FILE"
+            set +a
+        fi
+        exec "$ENGINE/voice-daemon"
+        ;;
+    -h|--help|help) usage ;;
+    *)       usage; exit 1 ;;
+esac

@@ -1,0 +1,14 @@
+__pycache__/
+target/
+dist/
+build/
+.venv/
+node_modules/
+certs/
+.env*
+*.local.*
+*.db
+captures/
+*.wav
+prebuilt/
+app/dev/shots/

@@ -1,0 +1,3326 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["websockets>=13", "faster-whisper>=1.1", "numpy>=1.26"]
+# ///
+"""
+gvoice daemon: dictation for Wayland, typed into the focused window.
+
+  press   -> voice key -> pw-record
+  press   -> voice key -> faster-whisper -> paste or type -> focused window
+
+Whisper runs here, on the graphics card or the processor. No account, and no
+sound leaves the machine.
+"""
+
+import asyncio
+import collections
+import fcntl
+import glob
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import difflib
+import wave
+import zlib
+from urllib.parse import parse_qs, unquote, urlsplit
+from http import HTTPStatus
+from pathlib import Path
+
+import numpy as np
+
+# A saved snippet travels in the address, and the default stops at 8192 bytes.
+os.environ.setdefault("WEBSOCKETS_MAX_LINE_LENGTH", "262144")
+from websockets.asyncio.server import serve
+from websockets.datastructures import Headers
+from websockets.http11 import Response
+
+BIND_HOST = "localhost"
+PORT = int(os.environ.get("GVOICE_PORT", "8756"))
+SHARE = Path(os.environ.get("GVOICE_HOME", Path.home() / ".local/share/gvoice"))
+TOKEN_FILE = SHARE / "token"
+STATE_FILE = SHARE / "state.json"
+# EVERY DICTATION, not just the last one. `last_text` is a single slot and
+# `voice retype` spends it, so the moment you dictate again the previous thing
+# is gone; three transcriptions were lost that way and only survived because
+# they happened to be in the journal. This is the list the shell's transcription
+# clipboard reads, and picking a row out of it is what refills that slot.
+#
+# A plain file rather than something served over the HTTP API, because the
+# reader is a QML FileView that can watch it: the panel then updates as you
+# speak with nothing polling and no token to hand around.
+HISTORY_FILE = SHARE / "history.json"
+# Bounded by what is useful to scroll rather than by cost: the whole file at
+# this size is a few tens of KB.
+HISTORY_MAX = 100
+EVENT_SOCK = SHARE / "events.sock"
+# Recent recordings, kept so a bad transcription can actually be investigated.
+# Moving capture into memory once made a misheard clip unrecoverable without
+# attaching a debugger to the running daemon; a few hundred KB each is a cheap
+# price for never being in that position again.
+CLIP_DIR = SHARE / "clips"
+# Bounded by bytes, not by a clip count. A count is the wrong unit for this:
+# ten five-minute recordings are 96MB and ten one-word ones are under a
+# megabyte, so a fixed count either throws away a fortnight of short dictations
+# or quietly grows to whatever the longest ones happen to be. With a budget
+# every clip survives until the directory genuinely fills, and only then do the
+# oldest go, oldest first, until it fits again.
+CLIP_BUDGET_BYTES = int(os.environ.get("GVOICE_CLIP_BUDGET", 1024 ** 3))
+
+SAMPLE_RATE = 16000
+# 256 samples is 16ms, so the meter updates ~62 times a second, matching a 60Hz
+# display. It was 512 (~31Hz) and the waveform visibly stepped: 31 discrete
+# heights a second is under the rate at which the eye stops seeing individual
+# jumps. The shell doubles its bar count to match, so the extra resolution buys
+# a finer waveform rather than a faster-scrolling one.
+CHUNK_SAMPLES = 256
+
+# The level meter calibrates itself against the room instead of using fixed dBFS
+# thresholds. A fixed window cannot work across microphones: measured here, an
+# idle room on this headset already sat at -16 dBFS, which a -55..-8 mapping read
+# as 0.8 before anyone had spoken, leaving speech no headroom to show in. So the
+# noise floor is TRACKED and the bars show how far above it you are.
+#
+# How far above the noise floor the bars start moving at all.
+LEVEL_MARGIN_DB = 8.0
+# The meter scales itself to the last ~10 seconds, taken as PERCENTILES of that
+# window rather than as running trackers.
+#
+# The first version used a one-pole floor that adapted whenever the signal was
+# above it, which ratchets: over a long sentence the "floor" climbed to the level
+# of the speech, so the voice was by definition never above it and the waveform
+# went dead. Measured on a real session: 1247 level events, 4 of them non-zero.
+# A percentile cannot ratchet, because loud samples are outvoted rather than
+# integrated.
+# Expressed in SECONDS and converted, so changing the chunk size cannot silently
+# change how much history the meter calibrates against.
+LEVEL_WINDOW_SECONDS = 9.6
+LEVEL_WINDOW = max(30, round(LEVEL_WINDOW_SECONDS * SAMPLE_RATE / CHUNK_SAMPLES))
+FLOOR_PERCENTILE = 10
+PEAK_PERCENTILE = 95
+# Never normalise across less than this. Without it, a recording of nothing would
+# stretch room hiss to full height and the bars would dance to silence.
+MIN_SPAN_DB = 12.0
+# Headroom above the 95th percentile before the bars are full. Without it the
+# top of the scale sits exactly ON p95, so by definition ~5% of chunks clip - and
+# measured on real speech it was 15%, because a rolling percentile lags a loud
+# burst. Flat-topped peaks are the one artefact that makes a meter look broken
+# rather than loud.
+LEVEL_HEADROOM = 1.3
+
+# Moving-average width for the DC blocker, in samples. ~25ms puts the corner
+# near 40Hz: well under speech, well over the offset drift it exists to remove.
+DC_WINDOW = 401
+
+# Whisper is handed a level-normalised copy; the wav on disk stays as captured.
+#
+# Measured across a day of clips on one computer, speech sits at -45 dBFS. The analog
+# gain is low, and turning the interface up is NOT the fix: it lifts the room by
+# exactly as much, and the speech-to-floor ratio held at 15-22 dB across clips
+# spanning 28 dB of gain. The knob cannot change that ratio, so the noise it
+# makes audible was always there.
+#
+# What quiet audio does cost is words. At -43 dBFS one clip came back missing
+# "currently" and truncated mid-sentence; the same clip at -20 transcribed both,
+# and another turned "central position" into the correct "center position" and
+# resolved a stutter it had otherwise repeated. So the gain goes on here, after
+# capture, where it is free and where it cannot touch the archive.
+NORMALIZE_TARGET_DBFS = -20.0
+# Speech, as a high percentile of frame RMS. Not the overall RMS, which the
+# pauses drag down, and not the peak, which one chair creak owns.
+NORMALIZE_PERCENTILE = 90
+# A recording of an empty room has a 90th percentile too. Without a ceiling on
+# the gain, it gets stretched to full scale as hiss and Whisper hallucinates
+# sentences into it.
+NORMALIZE_MAX_GAIN_DB = 30.0
+# Keep the peak this far below full scale. float32 cannot overflow, but a
+# flat-topped waveform is a distorted one and the mel spectrogram sees it.
+NORMALIZE_CEILING_DBFS = -1.0
+
+# Splitting a recording into language runs. See Daemon.language_runs: Whisper
+# tags one language per call, so a mixed recording has to be cut up before it is
+# asked. These govern where the cuts go and how willing it is to believe a
+# switch happened.
+SPLIT_SILENCE_MS = 400      # a sentence pause, not a paragraph break
+MIN_DETECT_BLOCK_S = 2.0    # shorter blocks inherit the language, they do not vote
+LANGUAGE_SWITCH_P = 0.60    # how sure it must be to change language mid-recording
+
+# Per-segment confidence, appended for later analysis. See Daemon.log_confidence:
+# this is evidence being gathered, not a filter. Nothing reads it back yet.
+CONFIDENCE_LOG = SHARE / "confidence.jsonl"
+
+WHISPER_MODEL = os.environ.get("GVOICE_MODEL", "large-v3-turbo")
+# Physical cores. Handing CTranslate2 all 16 SMT threads measurably hurts.
+WHISPER_THREADS = int(os.environ.get("GVOICE_THREADS", str(max(1, (os.cpu_count() or 8) // 2))))
+# Where CTranslate2 runs and in what precision. The defaults work on any
+# computer; the installer writes better ones to ~/.config/gvoice/env when it
+# finds an NVIDIA card. Word error rate measured on 400 LibriSpeech sentences
+# (test-clean + test-other), and the time one 5 s decode takes on an RTX 3090:
+#
+#   large-v3        float16        2.66%  4.24%   3.9 GB  289 ms
+#   large-v3-turbo  int8_float16   2.38%  4.21%   1.3 GB  157 ms
+WHISPER_DEVICE = os.environ.get("GVOICE_DEVICE", "cpu")
+WHISPER_COMPUTE = os.environ.get("GVOICE_COMPUTE", "int8")
+
+# Machine-local dictation config: the vocabulary lives here, and this is where
+# the systemd unit reads GVOICE_DEVICE and friends from. Deliberately outside
+# the repo this script is in.
+CONFIG_DIR = Path(os.environ.get("GVOICE_CONFIG", Path.home() / ".config/gvoice"))
+# Whisper conditions its decoding on a short piece of text before it hears any
+# audio, which is the cheapest accuracy knob it has: a PUNCTUATED prompt biases
+# it toward punctuated output instead of one endless comma splice, and naming
+# the words this person actually says biases it toward spelling them right. It
+# costs nothing at run time, and gvoice was passing none at all.
+DEFAULT_PROMPT = ("Yesterday I searched on duckduckgo.com. "
+                  "This transcript is punctuated properly.")
+INITIAL_PROMPT = os.environ.get("GVOICE_PROMPT", DEFAULT_PROMPT)
+# The modules beside this file. The vocabulary and rules they apply are the
+# user's own and live in ~/.config/gvoice; see voicerules.py.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import voicerules  # noqa: E402
+# Pauses or dims whatever is playing while a dictation runs, by the rules in
+# ~/.config/gvoice/settings.json. Shared with the banditshell launcher plugin.
+import media as gmedia  # noqa: E402
+# Cleans the transcript up while the key is held, and carries out what is said
+# to gvoice rather than dictated through it.
+import commands  # noqa: E402
+import desktop  # noqa: E402
+import field  # noqa: E402
+import japanese  # noqa: E402
+import learn  # noqa: E402
+import polish  # noqa: E402
+import richtext  # noqa: E402
+
+# WINDOWS THAT MUST BE TYPED INTO RATHER THAN PASTED INTO, one regex per line,
+# blank lines and #-comments ignored. Matched case-insensitively against the
+# focused window's class, its initial class and its title, so a stubborn app can
+# be caught by whichever of the three actually identifies it.
+#
+# This exists because detection cannot be complete: a game is not a thing the
+# compositor knows about, only a window like any other, and the built-in
+# patterns below are the shapes games USUALLY have rather than a definition. The
+# file is where anything they miss goes, and it is read on every dictation so a
+# line added to it works on the next sentence and not the next login.
+TYPE_CLASSES_FILE = CONFIG_DIR / "type-classes"
+
+# How the machine spells "game", as opposed to anything about this computer:
+#
+#   steam_app_570   a Steam title, native or Proton, launched from the client
+#   gamescope       anything Steam ran inside its own nested compositor
+#   *.exe           Wine and Proton, which is most of what is left
+#
+# Matched against class and initialClass only. The title is the user file's to
+# match on, because a title is a sentence and a pattern loose enough to be
+# useful in one is far too loose to apply to everything by default.
+GAME_CLASS_PATTERNS = (
+    r"^steam_app_\d+$",
+    r"^gamescope",
+    r"^steam_proton",
+    r"\.exe$",
+)
+# A game launched by Steam carries its app id in its environment, which is the
+# one signal that does not depend on what the window chose to call itself.
+# `SteamAppId=0` is the client's own UI, and pasting into that works fine.
+STEAM_APP_ENV = re.compile(rb"^Steam(?:App|Game)Id=[1-9]", re.MULTILINE)
+
+# How long the transcript is allowed to sit on the clipboard before what was
+# there is put back. It has to outlast the target application's own read, which
+# happens a few milliseconds after the Ctrl+V but is asynchronous and can be
+# late on a busy machine; too short and the application reads the RESTORED
+# content and pastes the wrong thing. Nothing is lost by being generous here: it
+# runs in a worker thread, and the shell's typing phase lasts longer anyway.
+CLIP_RESTORE_DELAY = 0.4
+# "There was genuinely nothing on the clipboard", as its own value so it cannot
+# be confused with "the clipboard could not be read"; see clipboard_snapshot.
+CLIP_EMPTY = ("", b"")
+# A clipboard bigger than this is not held in memory to be put back. Nothing is
+# destroyed by the paste that was not already going to be, and a 200MB video on
+# the clipboard is not worth a copy of itself in this process.
+CLIP_RESTORE_MAX = 32 * 1024 * 1024
+
+# WINDOWS WHERE PASTE IS CTRL+SHIFT+V rather than Ctrl+V, one regex per line,
+# same format and same reasoning as TYPE_CLASSES_FILE: detection cannot be
+# complete, so this file is where anything the built-in list misses goes.
+PASTE_SHIFT_FILE = CONFIG_DIR / "terminal-classes"
+
+# A TERMINAL DOES NOT PASTE ON CTRL+V AND NEVER HAS. Ctrl+V is the terminal's
+# own quoted-insert, which is older than the clipboard, so every emulator
+# settled on the shifted chord for pasting instead. Sending Ctrl+V to one does
+# not paste and does not fail either: the keystroke is delivered, accepted, and
+# nothing appears - a silent nothing, in the application dictation is used in
+# most.
+TERMINAL_CLASS_PATTERNS = (
+    r"^kitty$",
+    r"^foot(client)?$",
+    r"^alacritty$",
+    r"wezterm",
+    r"ghostty",
+    r"^konsole$",
+    r"^org\.gnome\.(terminal|console)$",
+    r"^kgx$",
+    r"^(u|)rxvt",
+    r"^xterm",
+    r"^st$",
+    r"^(terminator|tilix|sakura|contour|rio|blackbox)$",
+    r"^(xfce4|lxterminal|mate|qterminal|deepin)-?terminal$",
+    r"terminal$",
+)
+
+# Milliseconds between synthesised keystrokes when typing rather than pasting.
+# Not zero: a game reading its own input queue drops events delivered faster
+# than it polls, and the failure looks like dropped letters rather than like
+# speed. Halved from 12/8 because at that rate a long transcript on this route
+# still crawled in visibly; 6ms is ~165 characters a second and has kept every
+# character so far, but this is the pair to raise again if letters start going
+# missing, because dropped input is the worse failure of the two.
+TYPE_KEY_DELAY = 6
+TYPE_KEY_HOLD = 4
+
+# Two typed chunks closer together than this are one flow of speech and get a
+# space between them; a longer gap starts clean.
+CONTINUATION_WINDOW = 8.0
+# A microphone whose loudest sample stays under SILENT_PEAK (of 32768) this long
+# is muted or unplugged. A quiet room is far above it.
+SILENT_SECONDS = 1.0
+SILENT_PEAK = 4
+# Shorter than this and it was a stray tap, not speech.
+MIN_RECORDING_SECONDS = 0.35
+# How recent a real Escape press must be for the ESC bind's cancel to count.
+# The press is queued before the bind even runs, so this only has to cover a
+# slow fork of `voice cancel`.
+ESC_PROOF_SECONDS = 2.0
+# The typing phase is usually over in a blink (a clipboard paste is a single
+# keystroke), which would make the shell flash an indicator nobody can read.
+# Hold it long enough to register as a step.
+MIN_TYPING_PHASE = 0.45
+# Nothing is typed while a key is still physically down (see wait_for_release).
+KEY_POLL_INTERVAL = 0.016
+# A key held longer than this is stuck, latched, or someone leaning on the
+# keyboard. Type anyway rather than swallowing the text forever.
+KEY_RELEASE_TIMEOUT = 5.0
+# Give the compositor a moment to see the release before wtype's events arrive,
+# so the two cannot be processed in the same frame.
+KEY_RELEASE_SETTLE = 0.04
+# Used only when no input device is readable, so held keys cannot be detected at
+# all: long enough to cover an ordinary release, short enough not to feel laggy.
+KEY_RELEASE_FALLBACK = 0.25
+# Toggle mode can leave the mic open indefinitely if the second tap never
+# comes. That is the user's decision, not the daemon's: a 300s cap
+# kept cutting real rants off mid-sentence, so it is gone. An hour of audio is
+# ~115MB of RAM and transcribes in a couple of minutes on this GPU.
+#
+# STREAMING dictation, on the other key: rather than one batch at the end, the
+# recording is transcribed and typed as it goes, in chunks that end at pauses.
+STREAM_FLUSH_MIN = 3.0      # never flush more often than this, seconds
+STREAM_FLUSH_MAX = 10.0     # never let a flush wait longer than this
+STREAM_QUIET_LEVEL = 0.10   # the meter's "the mouth is closed" reading
+STREAM_QUIET_CHUNKS = 12    # quiet chunks demanded, ~0.4s of closed mouth
+
+# PRE-TRANSCRIPTION, on the normal key: nothing is typed until the key comes up,
+# but finished pieces of a long dictation are transcribed while you are still
+# talking, so at the release only the last piece is left to do.
+#
+# A piece ends at a NATURAL pause, never at a breath. Measured with Silero VAD
+# over 151 clips longer than a minute, 7075 gaps: the median gap is 0.64s, which
+# is breaths and the space between words, and 31% of gaps are 1s or longer,
+# about six a minute, which is where a thought ends. Replayed on 8 of those
+# clips (60s to 11.5min) the wait after release fell from 2.5-8.6s to 0.2-1.9s,
+# and the text got BETTER: the words matched the whole-clip decode 95-99%, but
+# a whole long clip loses its punctuation partway (the 11.5min one came back as
+# 15 sentences, pieced as 108) and twice invented a closing "Thank you.".
+PRE_PAUSE = 1.0             # seconds of silence that end a piece
+PRE_MIN_PIECE = 15.0        # never cut a piece shorter than this
+# A piece that has run this long without a 1s pause settles for a shorter one,
+# so a breathless rant cannot leave a long tail to decode at the release.
+PRE_LONG_PIECE = 30.0
+PRE_PAUSE_LONG = 0.6
+PRE_POLL = 0.5              # how often the worker looks for a pause
+
+# SPECULATION, on the normal key: the release should find its text already made.
+# A decode costs about 200ms however short the audio is (measured on the 3090,
+# large-v3 float16: 2s of audio 167-561ms, 5s 276ms, 20s 639ms, 30s 1072ms),
+# so the only way to have the text the instant the key comes up is to have
+# decoded it before. So at every pause, everything since the last piece is
+# decoded. At the release, if the newest of those decodes reaches past the last
+# speech, it is the answer and nothing is decoded at all. People stop talking
+# before they let go, and that gap is what the decode at the pause fills.
+SPEC_POLL = 0.03            # how often the worker looks at the audio
+# 0 means "whenever there is new speech", which is what it is set to. Waiting
+# for a pause (0.12s tried) let the GPU idle while the user talked, but the
+# release then usually caught a decode that had only just started: replayed on
+# 8 clips, short dictations waited 275-670ms instead of 79-530ms. Silence still
+# costs nothing, since a decode needs new speech since the last one.
+SPEC_QUIET = 0.0            # seconds of closed mouth before decoding
+SPEC_TRAIL = 0.3            # seconds past the last loud chunk a decode must reach
+SPEC_FORCE_EVERY = 8.0      # decode anyway after this much talk without a pause
+SPEC_COVER_PAD = 0.15       # a decode must reach this far past the last speech
+
+# CONTEXT CHECK: every piece is decoded alone, and alone is where Whisper
+# invents things (a piece with 6.4s of real speech came back as an
+# email address three times). So while the user is still talking, the main
+# model re-decodes finished pieces again with up to a minute of what came
+# before, where its own 30s windows fall in different places. Where the two
+# readings agree, nothing happens. Where they disagree badly, a third decode of
+# the piece alone and without the prompt breaks the tie. Never waited for: the
+# release takes whatever has been checked by then.
+CHECK_EVERY = 30.0          # seconds of unchecked pieces before a check runs
+CHECK_CONTEXT = 60.0        # how much already-checked audio goes in front
+CHECK_AGREE = 0.6           # word similarity below which two readings disagree
+
+# A second copy of the model for the decodes at pauses, so they never queue
+# behind the context check, and the release never queues behind either. About
+# 3GB of VRAM at float16. Off on a cpu box by default: there it would only
+# fight for the cores, and everything runs on the one copy in turn.
+EXTRA_MODELS = min(1, int(os.environ.get("GVOICE_EXTRA_MODELS", "1" if WHISPER_DEVICE == "cuda" else "0")))
+
+
+def auto_langs() -> list[str]:
+    """The languages the user speaks, the one a dictation starts in first.
+
+    Auto-detect only ever picks from these. An accent on one language reads as
+    another to Whisper, so anything outside falls to the best guess inside.
+    """
+    return gmedia.load_settings()["languages"]
+
+
+def log(*a):
+    print(f"[gvoice {time.strftime('%H:%M:%S')}]", *a, file=sys.stderr, flush=True)
+
+
+voicerules.log = log
+gmedia.log = log
+
+
+commands.log = desktop.log = polish.log = field.log = learn.log = richtext.log = log
+
+
+def dc_block(x: np.ndarray, window: int = DC_WINDOW) -> np.ndarray:
+    """Subtract a moving average: removes DC and sub-40Hz rumble, keeps speech.
+
+    THIS IS NOT COSMETIC. Measured on this machine's capture, the microphone
+    arrives with a DC offset of -0.14 full-scale against a voice whose amplitude
+    is 0.025 - the offset was five times larger than the signal. Two things break
+    as a result, and neither looks like an offset problem from the outside:
+
+      - every chunk's RMS is dominated by the offset instead of the voice, so the
+        level meter reads a constant and the waveform never moves;
+      - Silero VAD cannot segment it, and silently discards most of the audio. A
+        25s recording came back as "also for do something". With the offset
+        removed, the same clip and the same VAD returns all 71 words.
+
+    Whisper itself is largely immune, because a mel spectrogram barely looks at
+    0Hz - which is exactly why this was invisible until the meter was added.
+
+    Done with a cumsum rather than an IIR so it stays O(n) in numpy and does not
+    drag in scipy for one first-order filter.
+    """
+    if x.size < window:
+        return (x - x.mean()).astype(np.float32)
+    pad = (window - 1) // 2
+    padded = np.pad(x, (pad, pad), mode="edge")
+    cumulative = np.concatenate(([0.0], np.cumsum(padded, dtype=np.float64)))
+    moving = (cumulative[window:] - cumulative[:-window]) / window
+    return (x - moving[:x.size]).astype(np.float32)
+
+
+def normalize(x: np.ndarray) -> np.ndarray:
+    """Raise quiet speech to a workable level. Expects DC-blocked float32.
+
+    Only ever boosts. A clip already at or above the target is handed back
+    untouched, so this cannot quietly turn down a recording that was fine.
+    """
+    frames = x[:x.size // CHUNK_SAMPLES * CHUNK_SAMPLES]
+    if frames.size == 0:
+        return x
+    rms = np.sqrt((frames.reshape(-1, CHUNK_SAMPLES) ** 2).mean(axis=1))
+    speech = float(np.percentile(rms, NORMALIZE_PERCENTILE))
+    peak = float(np.abs(x).max())
+    if speech <= 0.0 or peak <= 0.0:
+        return x
+    gain = min(
+        10 ** ((NORMALIZE_TARGET_DBFS - 20 * math.log10(speech)) / 20),
+        10 ** (NORMALIZE_MAX_GAIN_DB / 20),
+        10 ** (NORMALIZE_CEILING_DBFS / 20) / peak,
+    )
+    if gain <= 1.0:
+        return x
+    log(f"normalise {20 * math.log10(gain):+.1f} dB"
+        f" (speech {20 * math.log10(speech):.1f} dBFS)")
+    return (x * gain).astype(np.float32)
+
+
+def apply_vocabulary(text: str) -> str:
+    """The vocabulary file, then the spellings learned from corrections."""
+    text = voicerules.apply_vocabulary(text)
+    try:
+        return learn.apply(text)
+    except Exception as e:
+        log("learned spellings not applied:", e)
+        return text
+
+
+def learned_terms() -> list:
+    try:
+        return learn.terms()[-20:]
+    except Exception as e:
+        log("learned spellings not read:", e)
+        return []
+
+
+voicerules.extra_terms = learned_terms
+_uses = {"at": 0.0, "stamp": None, "counts": {}}
+
+
+def term_uses() -> dict:
+    """How often each vocabulary term was dictated lately, counted again beside the dictation."""
+    terms, _ = voicerules.vocabulary()
+    stamp = voicerules._vocab["stamp"]
+    if stamp != _uses["stamp"] or time.monotonic() - _uses["at"] > 6 * 3600:
+        _uses.update(at=time.monotonic(), stamp=stamp)
+
+        def count():
+            try:
+                import speechstats
+                _uses["counts"] = speechstats.term_uses(terms)
+            except Exception as e:
+                log("could not count the vocabulary's use:", e)
+        threading.Thread(target=count, daemon=True).start()
+    return _uses["counts"]
+
+
+voicerules.term_uses = term_uses
+
+
+def speech_spans(raw: bytes) -> tuple[list, int]:
+    """Silero VAD over s16 samples: ([{start, end}, ...], sample count).
+
+    Fine-grained on purpose (100ms gaps count), because the caller decides
+    which gaps matter. DC-blocked first, see dc_block.
+    """
+    from faster_whisper.vad import get_speech_timestamps, VadOptions
+    audio = dc_block(np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0)
+    return get_speech_timestamps(audio, VadOptions(
+        min_silence_duration_ms=100, min_speech_duration_ms=100, speech_pad_ms=0)), audio.size
+
+
+# A piece is suspect when it says far too little for the speech in it, or says
+# the same thing over and over. People talk at ~2.2 words a second of
+# recording, more per second of actual speech, so under 0.8 is not a quiet
+# sentence but a lost one. The ratio is Whisper's own repetition test, applied
+# to the text, with a looser limit: real transcripts here reach 2.4 once they
+# are a few thousand characters long, and a looped phrase sits near 15.
+MIN_WORDS_PER_SPEECH_SECOND = 0.8
+MAX_TEXT_COMPRESSION = 4.0
+CJK_CHAR = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+CLAUSE_BREAK = re.compile(r"[,.;!?。、！？]+\s*")
+
+
+def looks_wrong(text: str, speech_seconds: float) -> bool:
+    if speech_seconds < 3.0:
+        return False
+    # CJK characters count as well as words, so a language without spaces is
+    # not read as one long word. Only those characters: counting every
+    # character let "youatexample.com" three times, invented over
+    # 6.4s of real speech, pass as 17 words.
+    cjk = len(CJK_CHAR.findall(text))
+    if max(len(text.split()), cjk // 5) < MIN_WORDS_PER_SPEECH_SECOND * speech_seconds:
+        return True
+    # A short loop compresses too little for the ratio test below to notice.
+    clauses = [c for c in (c.strip().lower() for c in CLAUSE_BREAK.split(text)) if len(c) >= 10]
+    if any(clauses.count(c) >= 3 for c in set(clauses)):
+        return True
+    data = text.encode()
+    return len(data) > 60 and len(data) / len(zlib.compress(data)) > MAX_TEXT_COMPRESSION
+
+
+def echoes_prompt(text: str) -> bool:
+    """True when most of the text is the prompt read back, not speech.
+
+    Seen on a piece of real speech: "This transcript is punctuated
+    properly. Terms that come up are punctuated properly." Counted in word
+    triples, so the user saying one listed term is nowhere near enough.
+    """
+    words = re.findall(r"[^\W_]+", text.lower())
+    if len(words) < 3:
+        return False
+    prompt = re.findall(r"[^\W_]+", (voicerules.whisper_prompt(INITIAL_PROMPT) or "").lower())
+    known = {tuple(prompt[i:i + 3]) for i in range(len(prompt) - 2)}
+    triples = [tuple(words[i:i + 3]) for i in range(len(words) - 2)]
+    return sum(t in known for t in triples) / len(triples) > 0.5
+
+
+def prune_clips(keep=()):
+    """Delete the oldest clips until CLIP_DIR fits inside its byte budget.
+
+    Oldest first, by modification time: a second clip in the same second
+    gets a numbered name that does not sort after the first. The newest is never a
+    candidate, so a single recording larger than the whole budget still lands
+    somewhere rather than being written and immediately removed. Nor is
+    anything in keep: the clip of a cancelled dictation stays until it has
+    been restored, however many dictations come after it.
+    """
+    sizes = []
+    for path in CLIP_DIR.glob("*.wav"):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        sizes.append((st.st_mtime, path.name, path, st.st_size))
+    sizes.sort()
+    sizes = [(path, size) for _, _, path, size in sizes]
+    kept = {str(k) for k in keep if k} | ({str(sizes[-1][0])} if sizes else set())
+    total = sum(size for _, size in sizes)
+    for path, size in sizes:
+        if total <= CLIP_BUDGET_BYTES:
+            break
+        if str(path) in kept:
+            continue
+        try:
+            path.unlink()
+        except OSError as e:
+            log("could not prune clip:", path.name, e)
+            continue
+        total -= size
+
+
+def new_clip_path() -> Path:
+    """Where the next clip goes: named for the second it was saved in.
+
+    A second name gets a number rather than replacing the first, because a
+    cancel and the next dictation can land in the same second, and the
+    cancelled clip is the one that must not be written over.
+    """
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    path = CLIP_DIR / f"{stamp}.wav"
+    n = 1
+    while path.exists():
+        n += 1
+        path = CLIP_DIR / f"{stamp}-{n}.wav"
+    return path
+
+
+def read_clip(path) -> bytes:
+    """The raw s16 samples of a clip save_clip wrote."""
+    with wave.open(str(path), "rb") as w:
+        return w.readframes(w.getnframes())
+
+
+def _ioc(direction: int, nr: int, size: int) -> int:
+    return (direction << 30) | (size << 16) | (ord("E") << 8) | nr
+
+
+def close_later(fds):
+    """Close input devices without waiting for it.
+
+    The kernel takes about 10 ms to let go of each one. With 25 of them that was
+    a quarter of a second, once before the recorder started and once more before
+    the text went in.
+    """
+    def close():
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if fds:
+        threading.Thread(target=close, daemon=True).start()
+
+
+class EscapeWitness:
+    """Says whether a real keyboard pressed Escape a moment ago.
+
+    The ESC bind `voice key` arms while recording is not proof the user
+    pressed Escape. Hyprland 0.57 matches a virtual keyboard's keycodes
+    against the real keymap, and wtype puts the first key it sends on keycode
+    9, which is Escape there: `wtype -k Return` from an agent testing the
+    launcher fired the bind and threw away 50 seconds of
+    dictation. Measured: `wtype -k F24` fires an ESCAPE bind every time.
+
+    So the keyboards are opened when a recording starts, and a cancel from
+    the ESC bind only counts if one of them queued an Escape press. evdev
+    hands every reader its own copy of the events, so the press is in this
+    queue before Hyprland has even run the bind. wtype makes no evdev device
+    at all; uinput devices (ydotool, other virtual keyboards) are skipped.
+    """
+
+    EV_KEY, KEY_ESC = 1, 1
+    EVENT = struct.Struct("llHHi")
+    BUS_VIRTUAL = 0x06
+
+    def __init__(self):
+        self.fds: list[int] = []
+        self.last_press = None
+        self.names: list[str] = []
+
+    def open(self) -> bool:
+        self.close()
+        names, others = [], []
+        for path in sorted(glob.glob("/dev/input/event*")):
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            try:
+                name = fcntl.ioctl(fd, _ioc(2, 0x06, 256), bytes(256)).split(b"\0")[0].decode(errors="replace")
+                bus = struct.unpack("HHHH", fcntl.ioctl(fd, _ioc(2, 0x02, 8), bytes(8)))[0]
+                keys = fcntl.ioctl(fd, _ioc(2, 0x20 + self.EV_KEY, 96), bytes(96))
+                real = (bus != self.BUS_VIRTUAL and "virtual" not in name.lower()
+                        and "ydotool" not in name.lower() and keys[0] & (1 << self.KEY_ESC))
+                if real:
+                    # Event times on the monotonic clock, to compare with ours.
+                    fcntl.ioctl(fd, _ioc(1, 0xa0, 4), struct.pack("i", time.CLOCK_MONOTONIC))
+            except OSError:
+                real = False
+            if real:
+                self.fds.append(fd)
+                names.append(name)
+            else:
+                others.append(fd)
+        close_later(others)
+        if names != self.names:
+            log("Escape is checked on:", ", ".join(names) or "no keyboard")
+            self.names = names
+        return bool(self.fds)
+
+    def pressed_within(self, seconds: float) -> bool | None:
+        """True if a real Escape went down in the last `seconds`; None if no keyboard is readable."""
+        if not self.fds:
+            return None
+        size = self.EVENT.size
+        for fd in self.fds:
+            while True:
+                try:
+                    data = os.read(fd, size * 64)
+                except (BlockingIOError, OSError):
+                    break
+                if not data:
+                    break
+                for off in range(0, len(data) - size + 1, size):
+                    sec, usec, kind, code, value = self.EVENT.unpack_from(data, off)
+                    if kind == self.EV_KEY and code == self.KEY_ESC and value == 1:
+                        self.last_press = sec + usec / 1e6
+        return self.last_press is not None and time.monotonic() - self.last_press <= seconds
+
+    def close(self):
+        close_later(self.fds)
+        self.fds = []
+        self.last_press = None
+
+
+def chosen_microphone() -> list[str]:
+    """pw-record's --target for the microphone picked in settings, or nothing.
+
+    "default" and any device that is not plugged in right now both leave
+    pw-record on the system default input, so a missing headset never turns
+    into a silent recording.
+    """
+    settings = gmedia.load_settings()
+    ranked = settings["microphones"] + [settings["microphone"]]
+    if ranked[0] == "default":
+        return []
+    try:
+        listing = subprocess.run(["pactl", "list", "short", "sources"],
+                                 capture_output=True, text=True, timeout=3).stdout
+    except Exception as e:
+        log("could not list microphones, using the default:", e)
+        return []
+    here = {line.split("\t")[1] for line in listing.splitlines() if "\t" in line}
+    for name in ranked:
+        if name == "default":
+            return []
+        if name in here:
+            return ["--target", name]
+    log("no chosen microphone is here, using the system default")
+    return []
+
+
+def microphones() -> list[dict]:
+    """Every microphone plugged in: {name, title}, name being what settings store."""
+    try:
+        found = json.loads(subprocess.run(["pactl", "-f", "json", "list", "sources"],
+                                          capture_output=True, text=True, timeout=3).stdout)
+    except Exception as e:
+        log("could not list microphones:", e)
+        return []
+    return [{"name": s["name"], "title": s.get("description") or s["name"]}
+            for s in found if s.get("name") and s.get("monitor_source", "") in ("", None)]
+
+
+def whisper_lang(tag: str) -> str | None:
+    """BCP-47 tag -> Whisper's ISO-639-1 code. 'auto' means let it detect.
+
+    Whisper models a language, not a locale: en-DK, en-GB and en-US are all just
+    'en' to it, and the accent is handled by the acoustic model rather than by
+    the tag. So the region half is dropped rather than passed through, which
+    would be rejected.
+    """
+    if not tag or tag == "auto":
+        return None
+    return tag.split("-")[0].lower()
+
+
+class Lane:
+    """One copy of the model and the lock that keeps it to one decode at a time."""
+
+    def __init__(self, name: str, model):
+        self.name, self.model, self.lock = name, model, threading.Lock()
+
+
+def word_similarity(a: str, b: str) -> float:
+    """0..1, how alike two transcripts are as sequences of words."""
+    norm = lambda t: re.findall(r"[^\W_]+", t.lower())
+    a, b = norm(a), norm(b)
+    if not a and not b:
+        return 1.0
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+
+class Daemon:
+    def __init__(self):
+        self.listening = False
+        self.rescuing = False  # shutting down, finishing a dictation first
+        state = self.load_state()
+        self.lang = state.get("lang") or auto_langs()[0]
+        self.last_error = None
+        # Persisted, so a restart (or a crash mid-session) does not lose the one
+        # thing `voice retype` exists to give back.
+        self.last_text = state.get("last_text", "")
+        # The newest cancelled dictation, kept so `voice restore` (and retype,
+        # while nothing newer has been said) can finish and type it. ESC
+        # once threw away 50 seconds of dictation, with no clip.
+        # Persisted without its audio; the clip on disk stands in for that.
+        self.cancelled_take = self.load_take(state.get("cancelled"))
+        self.restoring = False
+        self.last_clip = None       # where the newest stop wrote its clip
+        self.clip_threads: list[threading.Thread] = []
+        self.escape = EscapeWitness()
+        self.history = self.load_history()
+        self.last_typed_at = 0.0
+        self.type_seq = 0
+        self.type_lock = asyncio.Lock()
+        # Bumped by every cancel. Work that started before a cancel compares
+        # its ticket against this and drops its text instead of typing it.
+        self.cancels = 0
+        self.token = self.load_token()
+
+        # Whisper state
+        self.model = None
+        self.model_ready = threading.Event()
+        self.recorder = None
+        self.record_started_at = 0.0
+        self.audio = bytearray()   # raw s16 mono, accumulated while recording
+        self.reader = None
+        # Recent chunk levels in dBFS, the window the meter scales itself to.
+        self.db_window = collections.deque(maxlen=LEVEL_WINDOW)
+        # Streaming dictation state: how much of the buffer has been typed
+        # already, the text already typed, and the in-flight flush, if any.
+        # The lock serialises model access between flushes, the stop path and
+        # the /file debug route, which can all be in flight at once.
+        self.streaming = False
+        self.stream_flush = 0
+        self.stream_typed: list[str] = []
+        self.flush_task = None
+        # Model copies by job: "main" for the release, the streaming key, /file
+        # and the context check; "spec" for the decodes at pauses. On a box
+        # without the extra copy there is only main.
+        self.lanes: dict[str, Lane] = {}
+        self._tl = threading.local()
+        self.recent_levels = collections.deque(maxlen=STREAM_QUIET_CHUNKS)
+        # Pre-transcription state: the pieces already transcribed, untouched by
+        # the vocabulary, as {start, end, text, checked} in bytes, the byte
+        # offset they cover up to, and the worker. pre_session tells a worker
+        # from a previous dictation to keep out. spec_done is the newest
+        # finished speculative decode, spec_running the one in flight, both
+        # {start, end, text, event}.
+        self.pre_pieces: list[dict] = []
+        self.spec_done = None
+        self.spec_running = None
+        self.typed_ms = 0.0
+        self.text_at = 0.0          # when the newest text reached the window
+        self.clip_prefetch = None   # clipboard read ahead of a paste, see paste_text
+        self.pre_cut = 0
+        self.last_loud = 0      # byte offset of the newest chunk that was not quiet
+        self.pre_session = 0
+
+        # What the shell is told. One of: idle, listening, processing, typing.
+        self.phase = "idle"
+        self.level = 0.0
+        self.event_clients = set()
+        self.loop = None
+        self.media = gmedia.Media()
+        self.media_try = None   # the timer ending a "try it" from the Voice app
+        self.media.recover()
+        # The cleanup of the dictation in hand, the window it started in, and
+        # whether it is an instruction (the command key) rather than text.
+        self.polisher = None
+        self.press_window = {}
+        self.commanding = False
+        # What the last dictation put in the window, both ways, for `voice undo`.
+        self.typed_exact = ""
+        self.typed_into = {}
+        self.last_insert = None
+        self.noticed = None         # the last line shown without the indicator, and when
+        self.learning = None        # set to stop following the box the last text went into
+
+    # ---------- persistence ----------
+
+    def load_token(self) -> str:
+        if TOKEN_FILE.exists():
+            return TOKEN_FILE.read_text().strip()
+        tok = secrets.token_urlsafe(32)
+        TOKEN_FILE.write_text(tok)
+        TOKEN_FILE.chmod(0o600)
+        return tok
+
+    def load_state(self) -> dict:
+        try:
+            return json.loads(STATE_FILE.read_text())
+        except Exception:
+            return {}
+
+    def save_state(self):
+        take = self.cancelled_take
+        STATE_FILE.write_text(json.dumps({
+            "lang": self.lang,
+            "last_text": self.last_text,
+            "cancelled": {k: v for k, v in take.items() if k != "audio"} if take else None,
+        }))
+
+    @staticmethod
+    def load_take(raw) -> dict | None:
+        """A cancelled dictation from state.json, if its clip is still on disk."""
+        if not isinstance(raw, dict) or not isinstance(raw.get("clip"), str):
+            return None
+        if raw.get("text") is None:
+            try:
+                # 44 bytes is a wav header with no samples: a write that never finished.
+                if Path(raw["clip"]).stat().st_size <= 44:
+                    return None
+            except OSError:
+                return None
+        take = {"clip": raw["clip"], "at": float(raw.get("at") or 0),
+                "pieces": [t for t in raw.get("pieces") or [] if isinstance(t, str)],
+                "from": int(raw.get("from") or 0),
+                "typed": [t for t in raw.get("typed") or [] if isinstance(t, str)],
+                "text": raw.get("text") if isinstance(raw.get("text"), str) else None,
+                "to_type": raw.get("to_type") if isinstance(raw.get("to_type"), str) else None,
+                "newest": bool(raw.get("newest")), "audio": None}
+        return take
+
+    def load_history(self) -> list:
+        try:
+            data = json.loads(HISTORY_FILE.read_text())
+        except Exception:
+            return []
+        # Tolerated rather than trusted: this file is on disk between runs and a
+        # half-written or hand-edited one must not take dictation down with it.
+        if not isinstance(data, list):
+            return []
+        return [e for e in data
+                if isinstance(e, dict) and isinstance(e.get("text"), str) and e.get("text")]
+
+    def save_history(self):
+        """Write the history where the shell can watch it.
+
+        Written to a temporary file and renamed, because the reader is a file
+        watcher: a plain write is truncate-then-fill, so anything watching can
+        wake on the empty middle and see the list momentarily gone. rename() is
+        atomic within a directory, so a watcher sees the old file or the new one
+        and never a partial one.
+        """
+        try:
+            tmp = HISTORY_FILE.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self.history))
+            tmp.replace(HISTORY_FILE)
+        except Exception as e:
+            log("could not save history:", e)
+
+    def remember(self, text: str, raw: str | None = None, clip: str | None = None):
+        """Put a finished transcription at the top of the history.
+
+        Deduplicated against the most recent entry only. Saying the same thing
+        twice in a row is nearly always a retry because the first one went
+        somewhere wrong, and two identical rows would just be two chances to
+        pick the same text. Anywhere further back it is kept: repeating a phrase
+        an hour later is a different act, and collapsing them would silently
+        reorder history.
+        """
+        text = text.strip()
+        if not text:
+            return
+        if self.history and self.history[0].get("text") == text:
+            return
+        self.history.insert(0, {
+            # Time-based and unique per entry, so the shell can key rows on it
+            # across reloads. Not the text: the same words said twice are two
+            # entries and must not collapse into one row in the panel.
+            "id": f"{time.time():.6f}",
+            "text": text,
+            "at": time.time(),
+            # The words as heard, when the cleanup changed them, and the recording.
+            **({"raw": raw} if raw and raw != text else {}),
+            **({"clip": clip} if clip else {}),
+        })
+        del self.history[HISTORY_MAX:]
+        self.save_history()
+
+    def history_entry(self, entry_id: str) -> dict | None:
+        return next((e for e in self.history if e.get("id") == entry_id), None)
+
+    # ---------- event stream to the shell ----------
+
+    async def event_client(self, reader, writer):
+        """One connected shell. Gets the current phase immediately, then updates."""
+        self.event_clients.add(writer)
+        try:
+            writer.write((json.dumps(self.event_payload()) + "\n").encode())
+            await writer.drain()
+            await reader.read()  # the shell never sends anything; wait for EOF
+        except Exception:
+            pass
+        finally:
+            self.event_clients.discard(writer)
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    def event_payload(self) -> dict:
+        # lang rides along on every update, not just the connect snapshot, so a
+        # pin pressed mid-recording recolours the pill while it is still up.
+        # cancel tells the shell this daemon can throw a dictation away, so an
+        # older daemon never gets a cancel button it cannot honour.
+        # restore says a cancelled dictation is kept and `voice restore` types it;
+        # restoring says the processing phase is a restore, which has no cancel.
+        return {"phase": self.phase, "level": round(self.level, 4), "lang": self.lang,
+                "cancel": self.can_cancel(), "restore": self.cancelled_take is not None,
+                "restoring": self.restoring}
+
+    def emit(self, **extra):
+        """Push the current phase/level to every connected shell.
+
+        Safe to call from the audio reader thread: the socket writes have to
+        happen on the event loop, so a call from anywhere else is bounced over
+        with call_soon_threadsafe rather than touching the transports directly.
+        """
+        payload = json.dumps({**self.event_payload(), **extra}) + "\n"
+
+        def push():
+            for writer in list(self.event_clients):
+                try:
+                    writer.write(payload.encode())
+                except Exception:
+                    self.event_clients.discard(writer)
+
+        if self.loop is None:
+            return
+        try:
+            if threading.current_thread() is threading.main_thread():
+                push()
+            else:
+                self.loop.call_soon_threadsafe(push)
+        except RuntimeError:
+            pass
+
+    def notice(self, text: str):
+        """A few words the phase cannot say, on the indicator, over the window in use.
+
+        About 25 characters fit there, so the whole line goes in the log.
+        """
+        log("notice:", text)
+        if self.event_clients:
+            self.emit(notice=text)
+            return
+        # No shell is listening. A key pressed over and over gets one line, not a stack.
+        now = time.monotonic()
+        if self.noticed and self.noticed[0] == text and now - self.noticed[1] < 4:
+            return
+        self.noticed = (text, now)
+        desktop.notify(text)
+
+    def set_phase(self, phase: str, level: float = None):
+        self.phase = phase
+        if level is not None:
+            self.level = level
+        elif phase != "listening":
+            self.level = 0.0
+        self.emit()
+
+    # ---------- whisper ----------
+
+    def preload_model(self):
+        """Load the model off the event loop, at startup.
+
+        Cold-loading large-v3-turbo takes seconds. Doing it on the first key
+        press would make dictation feel broken exactly once per boot, which is
+        the impression that sticks, so it happens up front instead.
+        """
+        def work():
+            try:
+                from faster_whisper import WhisperModel
+                t0 = time.time()
+                self.model = WhisperModel(
+                    WHISPER_MODEL,
+                    device=WHISPER_DEVICE,
+                    compute_type=WHISPER_COMPUTE,
+                    # Ignored outside the cpu device, and harmless there.
+                    cpu_threads=WHISPER_THREADS,
+                )
+                tokens = self.model.hf_tokenizer
+                voicerules.count_tokens = lambda text: len(tokens.encode(text, add_special_tokens=False).ids)
+                voicerules.whisper_prompt(INITIAL_PROMPT)
+                detail = (f"{WHISPER_THREADS} threads" if WHISPER_DEVICE == "cpu"
+                          else WHISPER_DEVICE)
+                self.lanes = {"main": Lane("main", self.model)}
+                extra = []
+                if EXTRA_MODELS:
+                    try:
+                        extra.append(Lane("spec", WhisperModel(
+                            WHISPER_MODEL, device=WHISPER_DEVICE, compute_type=WHISPER_COMPUTE,
+                            cpu_threads=WHISPER_THREADS)))
+                    except Exception as e:
+                        log("second model copy did not load, everything runs on one:", e)
+                self.lanes.update({l.name: l for l in extra})
+                log(f"whisper {WHISPER_MODEL} ready in {time.time()-t0:.1f}s "
+                    f"({detail}, {WHISPER_COMPUTE}, {1 + len(extra)} copies)")
+            except Exception as e:
+                self.last_error = f"model load failed: {e}"
+                log("ERROR:", self.last_error)
+            finally:
+                self.model_ready.set()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def start_recording(self):
+        if self.recorder and self.recorder.poll() is None:
+            return
+        self.audio = bytearray()
+        # Fresh window per recording: conditions (and the input device) can change
+        # between one press and the next, and a window still full of the last
+        # session's speech would put the floor at talking level and suppress the
+        # first words of this one.
+        self.db_window.clear()
+        # RAW TO A PIPE, not a wav to disk. The daemon needs the samples as they
+        # arrive anyway, to meter them for the shell's waveform, and once it has
+        # them the file is pure overhead: Whisper takes a numpy array directly,
+        # so there is nothing left to write a header for.
+        #
+        # The stream is tagged so anything else can still identify it in the
+        # PipeWire graph by name.
+        self.recorder = subprocess.Popen(
+            ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1",
+             "--format", "s16", "--raw", *chosen_microphone(),
+             "-P", '{ node.name = "gvoice-capture" '
+                   'application.name = "gvoice" '
+                   'media.role = "Communication" }',
+             "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        self.record_started_at = time.monotonic()
+        self.reader = threading.Thread(target=self._pump_audio,
+                                       args=(self.recorder,), daemon=True)
+        self.reader.start()
+
+    def _pump_audio(self, proc):
+        """Read raw samples, keep them, and meter each chunk for the shell.
+
+        Runs on its own thread and is tied to the process it was started with,
+        so a stale reader from a previous recording cannot append to the next
+        one's buffer.
+        """
+        chunk_bytes = CHUNK_SAMPLES * 2
+        heard = False       # anything above the hiss of a dead input
+        while True:
+            try:
+                data = proc.stdout.read(chunk_bytes)
+            except Exception:
+                break
+            if not data or proc is not self.recorder:
+                break
+            self.audio.extend(data)
+            if not heard:
+                heard = int(np.abs(np.frombuffer(data[:len(data) // 2 * 2], dtype=np.int16).astype(np.int32)).max()) > SILENT_PEAK
+                if not heard and len(self.audio) >= SILENT_SECONDS * SAMPLE_RATE * 2:
+                    heard = True
+                    log("the microphone gives no sound at all")
+                    self.notice("No microphone sound")
+            if self.phase == "listening":
+                self.level = self.meter(data)
+                if self.level >= STREAM_QUIET_LEVEL:
+                    self.last_loud = len(self.audio)
+                self.emit()
+                if self.streaming:
+                    self.recent_levels.append(self.level)
+                    self.maybe_flush()
+
+    def maybe_flush(self):
+        """Fire a streaming flush at a pause in the speech, never mid-word.
+
+        Two conditions, both about not cutting a word in half: enough new
+        speech has piled up since the last flush, and the mouth has been
+        closed for the last ~0.4s. The second is what picks WHERE the chunk
+        ends - a flush lands on silence, so Whisper sees a sentence that
+        stopped, not one that was guillotined. The max is the pressure valve:
+        somebody reading aloud without breathing still gets text every ten
+        seconds.
+
+        One flush in flight at a time, checked FIRST: this runs every 32ms
+        chunk, and without the guard a slow flush would still see `since`
+        past the limit and get re-queued behind itself every chunk, each
+        copy transcribing and pasting the same span.
+        """
+        if self.flush_task and not self.flush_task.done():
+            return
+        since = (len(self.audio) - self.stream_flush) / 2 / SAMPLE_RATE
+        if since < STREAM_FLUSH_MIN:
+            return
+        quiet = len(self.recent_levels) > 0 and max(self.recent_levels) < STREAM_QUIET_LEVEL
+        if since < STREAM_FLUSH_MAX and not quiet:
+            return
+        end = len(self.audio)
+        self.recent_levels.clear()
+        self.flush_task = asyncio.run_coroutine_threadsafe(
+            self.flush_stream(end), self.loop)
+
+    def meter(self, data: bytes) -> float:
+        """One chunk of s16 -> 0..1, scaled to the last ~10 seconds of room."""
+        samples = np.frombuffer(data, dtype=np.int16).astype(np.float32)
+        if samples.size == 0:
+            return 0.0
+        # Per-chunk mean removal, for the same reason transcription gets a full
+        # DC block: without it this measures the offset, not the voice. A chunk
+        # is 32ms, far shorter than the offset's drift, so its own mean is a good
+        # local estimate of it.
+        samples -= samples.mean()
+        rms = float(np.sqrt(np.mean(np.square(samples / 32768.0))))
+        db = 20.0 * math.log10(rms) if rms > 1e-9 else -90.0
+
+        self.db_window.append(db)
+        window = np.fromiter(self.db_window, dtype=np.float64)
+        base = np.percentile(window, FLOOR_PERCENTILE) + LEVEL_MARGIN_DB
+        span = max(MIN_SPAN_DB, (np.percentile(window, PEAK_PERCENTILE) - base) * LEVEL_HEADROOM)
+        return max(0.0, min(1.0, (db - base) / span))
+
+    def stop_recording(self) -> float:
+        """Stop the recorder and return the captured duration in seconds."""
+        proc, self.recorder = self.recorder, None
+        if not proc:
+            return 0.0
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        if self.reader:
+            self.reader.join(timeout=2)
+            self.reader = None
+        # Off the release path: writing a long clip is time the user would
+        # spend looking at an empty window. exit_now waits for it.
+        self.last_clip = self.spawn_clip(bytes(self.audio))
+        return len(self.audio) / 2 / SAMPLE_RATE
+
+    def spawn_clip(self, audio: bytes) -> str | None:
+        """Save a clip on its own thread; returns the path it will have."""
+        if not audio:
+            return None
+        CLIP_DIR.mkdir(parents=True, exist_ok=True)
+        path = new_clip_path()
+        # Claimed now, so a second save in the same second picks another name.
+        path.touch()
+        t = threading.Thread(target=self.save_clip, args=(audio, path))
+        self.clip_threads = [c for c in self.clip_threads if c.is_alive()] + [t]
+        t.start()
+        return str(path)
+
+    def save_clip(self, audio: bytes, path: Path | None = None):
+        """Write the recording to disk, then prune back to the clip budget."""
+        if not audio:
+            return
+        try:
+            CLIP_DIR.mkdir(parents=True, exist_ok=True)
+            path = Path(path) if path else new_clip_path()
+            # Written as captured, NOT DC-blocked, so what is on disk is exactly
+            # what the microphone produced. A clip that had already been cleaned
+            # up could not have told us the offset was there.
+            with wave.open(str(path), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(SAMPLE_RATE)
+                w.writeframes(audio)
+            take = self.cancelled_take
+            prune_clips(keep=[take["clip"]] if take else [])
+        except Exception as e:
+            log("could not save clip:", e)
+
+    def transcribe(self, raw: bytes | None = None, lang: str | None = None,
+                   langs: list[str] | None = None) -> str:
+        """Transcribe the captured buffer, or a caller-supplied s16 16k mono one.
+
+        The argument exists for the /file debug endpoint, which runs a wav on
+        disk through this exact path so "does the GPU work" and "did the prompt
+        help" can be answered without opening the microphone.
+        """
+        if self.model is None:
+            self.model_ready.wait(timeout=120)
+        if self.model is None:
+            return ""
+        # Straight from the captured buffer. int16 -> float32 in [-1, 1] is what
+        # faster-whisper wants; handing it the array skips a decode of a file we
+        # would only have written in order to read it straight back.
+        #
+        # dc_block is load-bearing, not tidying: see its docstring. Without it
+        # the VAD below throws away most of the speech.
+        if raw is None:
+            text = self.assemble()
+        else:
+            text = self.decode_span(raw, 0, lang=lang, langs=langs)
+        # Last resort for the names the prompt did not save. Pure string work on
+        # a finished transcript, so it cannot cost accuracy anywhere else.
+        return apply_vocabulary(text)
+
+    def assemble(self) -> str:
+        """The release: finished pieces, then the rest, decoding as little as possible.
+
+        Never waits for the piece worker or the context check. A piece still
+        being decoded is simply not used, because the speculative decode or the
+        final one below covers its audio as well.
+        """
+        t0 = time.monotonic()
+        pieces = list(self.pre_pieces)
+        bounds = {0} | {p["end"] for p in pieces}
+        cut = pieces[-1]["end"] if pieces else 0
+        end = len(self.audio) // 2 * 2
+        spans, _ = speech_spans(bytes(self.audio[cut:end]))
+        need = min(end, cut + spans[-1]["end"] * 2 + int(SPEC_COVER_PAD * SAMPLE_RATE) * 2) if spans else cut
+
+        def covers(spec):
+            return spec is not None and spec["start"] in bounds and spec["end"] >= need
+
+        start, tail, how = cut, None, ""
+        if not spans:
+            tail, how = "", "no speech after the last piece"
+        elif covers(self.spec_done):
+            start, tail, how = self.spec_done["start"], self.spec_done["text"], "speculated"
+        elif covers(running := self.spec_running):
+            running["event"].wait()
+            if running["text"] is not None:
+                start, tail, how = running["start"], running["text"], "waited for speculation"
+        if tail is None:
+            # Main unless the context check holds it; then the speculator's copy,
+            # which frees as soon as its own decode in flight is done.
+            lane = "main"
+            if self.lanes.get("main") and self.lanes["main"].lock.locked() and "spec" in self.lanes:
+                lane = "spec"
+            start, tail, how = cut, self.decode_piece(bytes(self.audio[cut:end]), lane), f"decoded on {lane}"
+        used = [p for p in pieces if p["end"] <= start]
+        log(f"release: {len(used)} pieces + {(end - start) / 2 / SAMPLE_RATE:.1f}s tail, "
+            f"{how}, {(time.monotonic() - t0) * 1000:.0f}ms")
+        return " ".join(t for t in [p["text"] for p in used] + [tail] if t)
+
+    # ---------- cleanup and commands ----------
+
+    def prepare(self, text: str) -> tuple[str, bool]:
+        """What the cleanup is given: the rules for this window, without "press enter"."""
+        ctx = voicerules.Context.from_window(self.press_window, self.lang)
+        return commands.split_enter(voicerules.apply_rules(text, ctx))
+
+    def cleaned(self, text: str, polisher=None, wait: float | None = None) -> tuple[str, bool]:
+        """(what to type, whether to press Enter after it)."""
+        settings = gmedia.load_settings()["cleanup"]
+        body, enter = self.prepare(text)
+        if not body.strip():
+            return "", enter
+        polisher = polisher or polish.Polisher(settings["level"])
+        out, how = polisher.finish(body, settings["wait"] if wait is None else wait)
+        log(f"cleanup ({polisher.level}): {how}")
+        auto = next((r for r in commands.rewrites() if r["auto"]), None)
+        if auto and polisher.level != "none":
+            end = time.monotonic() + 4.0
+            try:
+                out = commands.carry_out(auto["prompt"], out, lambda: time.monotonic() > end) or out
+            except Exception as e:
+                log(f"rewrite {auto['name']!r} failed, typing it without:", e)
+        # Once more, because a model may respell a name it was given right.
+        return commands.expand_snippets(japanese.marks(apply_vocabulary(out))), enter
+
+    def selected_text(self) -> str:
+        window = desktop.active_window()
+        try:
+            found = field.selection(window)
+            if found.text or found.reason == "password field":
+                return found.text or ""
+        except Exception as e:
+            log("could not read the selection:", e)
+        return self.copied_selection(window)
+
+    def copied_selection(self, window: dict) -> str:
+        """The selection of an app that shows nothing to accessibility, by copying it.
+
+        The primary selection says something was selected last, but not where, and
+        a copy in some editors takes the whole line when nothing is. Only when the
+        two agree is it the selection of this window. Never in a terminal, where
+        Ctrl+C stops what is running.
+        """
+        if wants_shift(window) or wants_typing(window):
+            return ""
+
+        def paste(*which):
+            got = subprocess.run(["wl-paste", *which, "--no-newline", "--type", "text"], capture_output=True, timeout=1)
+            return got.stdout.decode("utf-8", "replace") if got.returncode == 0 else ""
+
+        saved = None
+        try:
+            fix_wayland_display()
+            held = paste("--primary")
+            if not held.strip():
+                return ""
+            saved = self.clipboard_snapshot()
+            if saved is None:
+                return ""          # it could not be put back afterwards
+            subprocess.run(["wl-copy", "--clear"], check=True, timeout=2)
+            subprocess.run(["wtype", "-M", "ctrl", "-k", "c", "-m", "ctrl"], check=True, timeout=5)
+            end = time.monotonic() + 0.4
+            while time.monotonic() < end:
+                time.sleep(0.03)
+                copied = paste()
+                if copied:
+                    return copied if copied.split() == held.split() else ""
+            return ""
+        except Exception as e:
+            log("could not copy the selection:", e)
+            return ""
+        finally:
+            if saved is not None:
+                self.clipboard_restore(saved)
+
+    async def run_command(self, instruction: str, ticket: int, clip: str | None = None):
+        """Carry out an instruction on the selection, or write something new."""
+        if re.fullmatch(r"\W*undo(?: that| it| the edit)?\W*", instruction, re.I):
+            self.set_phase("idle")
+            await self.undo()
+            return
+        order, note = commands.meeting_order(instruction), commands.note_text(instruction)
+        if order or note:
+            tool = ("meetings.py", order) if order else ("scratchpad.py", "create", "--", note)
+            done = await asyncio.to_thread(self.run_tool, *tool)
+            self.notice({"start": "Recording the meeting", "stop": "Meeting saved", None: "Note saved"}[order]
+                        if done.returncode == 0 else (done.stderr or done.stdout).strip()[-160:] or "That did not work")
+            self.set_phase("idle")
+            return
+        await self.wait_for_release()
+        selected = await asyncio.to_thread(self.selected_text)
+        url = commands.lookup_url(instruction, selected)
+        if url:
+            log("command: looking it up in the browser")
+            subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.set_phase("idle")
+            return
+        instruction, enter = commands.split_enter(instruction)
+        try:
+            out = await asyncio.to_thread(commands.carry_out, instruction, selected,
+                                          lambda: ticket != self.cancels)
+        except Exception as e:
+            self.last_error = f"the command failed: {e}"
+            log(self.last_error)
+            out = None
+        if ticket != self.cancels:
+            return
+        if not out:
+            self.set_phase("idle")
+            self.emit(failed="command")
+            self.notice("That command did not work")
+            return
+        log(f"command: {len(selected)} characters selected, {len(out)} written")
+        self.last_text = out
+        self.save_state()
+        self.remember(out, clip=clip)
+        await self.type_with_phase(out, exact=True, enter=enter)
+        self.last_insert = {"window": self.typed_into, "typed": self.typed_exact,
+                            "other": selected, "at": time.time()}
+
+    def run_tool(self, script: str, *args):
+        """One of the programs beside this one, on the system Python."""
+        return subprocess.run(["python3", str(Path(__file__).resolve().parent / script), *args], capture_output=True, text=True, timeout=20)
+
+    async def undo(self) -> bool:
+        """Swap the text just typed for the words as heard, and back again."""
+        last = self.last_insert
+        if self.listening:
+            return False
+        if not last or not last["typed"]:
+            self.notice("Nothing to undo")
+            return False
+        window = await asyncio.to_thread(desktop.active_window)
+        if window.get("address") != last["window"].get("address"):
+            log("undo: another window is focused, so nothing is touched")
+            self.notice("That is in another window")
+            return False
+
+        box = await asyncio.to_thread(field.focused, window)
+        if box.known and box.text is not None and richtext.find(last["typed"].strip(), box.text) is None:
+            log("undo: the text is no longer in the box, so nothing is touched")
+            self.notice("That text is gone")
+            return False
+        # The app's undo takes back the newest thing first, and that must be the dictation.
+        before = box.before if box.known else None
+        part = richtext.find(last["typed"].strip(), before) if before else None
+        behind = part is not None and before[before.rindex(part) + len(part):].strip()
+        if behind:
+            log("undo: something was typed behind the text, so nothing is touched")
+            self.notice("You typed more after it")
+            return False
+        self.stop_learning()
+
+        def take_out():
+            if wants_shift(window) or wants_typing(window):
+                # A terminal has no undo to ask. One Backspace per character.
+                keys = ["-k", "BackSpace"] * min(len(last["typed"]), 4000)
+                subprocess.run(["wtype", "-d", "1", *keys], check=True, timeout=30)
+            else:
+                subprocess.run(["ydotool", "key", "29:1", "44:1", "44:0", "29:0"], check=True, timeout=5)
+            time.sleep(0.12)
+
+        await self.wait_for_release()
+        await asyncio.to_thread(take_out)
+        if part is not None and not wants_shift(window) and not wants_typing(window):
+            now = await asyncio.to_thread(field.focused, window)
+            if now.known and now.text == box.text and now.caret == box.caret:
+                # This box keeps no undo of its own. A plain line can go letter by letter.
+                if part != last["typed"].strip() or "\n" in part or not before.endswith(part):
+                    log("undo: the box has no undo, so nothing is touched")
+                    self.notice("This box cannot undo")
+                    return False
+                keys = ["-k", "BackSpace"] * len(part)
+                await asyncio.to_thread(subprocess.run, ["wtype", "-d", "1", *keys], check=True, timeout=30)
+                await asyncio.sleep(0.12)
+        typed, other = last["typed"], last["other"]
+        if other:
+            await self.type_with_phase(other, exact=True)
+            self.last_text = other
+            self.save_state()
+        self.last_insert = {**last, "typed": other, "other": typed} if other else None
+        return True
+
+    def _check_context(self, proc, session: int):
+        """Re-read finished pieces with what came before them, and fix the ones that disagree."""
+        forced = whisper_lang(self.lang)
+        while proc is self.recorder and session == self.pre_session:
+            time.sleep(PRE_POLL)
+            todo = [p for p in self.pre_pieces if not p["checked"]]
+            if not todo or (todo[-1]["end"] - todo[0]["start"]) / 2 / SAMPLE_RATE < CHECK_EVERY:
+                continue
+            try:
+                self.check_pieces(todo, forced, session)
+            except Exception as e:
+                log("context check failed, pieces stay as they are:", e)
+                return
+
+    def check_pieces(self, todo: list[dict], language: str, session: int):
+        sr2 = SAMPLE_RATE * 2
+        begin = max(0, todo[0]["start"] - int(CHECK_CONTEXT * SAMPLE_RATE) * 2)
+        audio = normalize(dc_block(np.frombuffer(bytes(self.audio[begin:todo[-1]["end"]]),
+                                                 dtype=np.int16).astype(np.float32) / 32768.0))
+        t0 = time.monotonic()
+        lane = self.lanes["main"]
+        with lane.lock:
+            segments, _ = lane.model.transcribe(
+                audio, language=language, beam_size=5, vad_filter=True,
+                condition_on_previous_text=False, word_timestamps=True,
+                initial_prompt=voicerules.whisper_prompt(INITIAL_PROMPT) if language == "en" else None)
+            words = [w for seg in segments for w in (seg.words or [])]
+        fixed = 0
+        for piece in todo:
+            if session != self.pre_session:
+                return
+            a, b = (piece["start"] - begin) / sr2, (piece["end"] - begin) / sr2
+            inside = [(w.word, w.start, w.end) for w in words if a <= (w.start + w.end) / 2 < b]
+            wide = "".join(w[0] for w in inside).strip()
+            piece["checked"] = True
+            if language == "en" and "ja" in auto_langs() and japanese.find(wide.split()):
+                with lane.lock:
+                    wide = japanese.splice(inside, lambda s, e: self.hear_japanese(lane.model, audio, s, e))
+            if word_similarity(piece["text"], wide) >= CHECK_AGREE:
+                continue
+            alone = self.decode_span(bytes(self.audio[piece["start"]:piece["end"]]), 0, prompt=False)
+            if word_similarity(alone, wide) > word_similarity(alone, piece["text"]):
+                log(f"context check fixed a piece: {piece['text'][:120]!r} -> {wide[:120]!r}")
+                piece["text"] = wide
+                fixed += 1
+            else:
+                log(f"context check kept a piece: {piece['text'][:120]!r} (context said {wide[:120]!r})")
+        log(f"context check: {len(todo)} pieces over {(todo[-1]['end'] - begin) / sr2:.0f}s, "
+            f"{fixed} fixed, {time.monotonic() - t0:.1f}s")
+
+    def _dictate(self, proc, session: int, ticket: int):
+        """While the key is held: decode at each pause, and cut pieces from those decodes.
+
+        Runs on its own thread for one recording, tied to its recorder, session
+        and cancel ticket. Nothing it makes is typed; transcribe() assembles it
+        at the release.
+
+        Whenever there is new speech (and once the mouth has been closed for
+        SPEC_QUIET), everything since the last piece is decoded: the release's
+        answer if the user lets go now. When a pause is long enough to cut at,
+        the piece before it is decoded too. Silence decodes nothing. One copy of
+        the model for all of it, where the first version kept a third copy just
+        for the pieces.
+        """
+        polisher = self.polisher
+        if polisher is not None and polisher.level != "none":
+            threading.Thread(target=polish.warm, daemon=True).start()
+        lane = "spec" if "spec" in self.lanes else "main"
+        forced = whisper_lang(self.lang)
+        spec_from = -1      # the newest decode's start and end, in bytes
+        spec_to = -1
+        while proc is self.recorder and session == self.pre_session:
+            time.sleep(SPEC_POLL)
+            if self.model is None:
+                continue
+            end = len(self.audio) // 2 * 2
+            start = self.pre_cut
+            quiet = (end - self.last_loud) / 2 / SAMPLE_RATE >= SPEC_QUIET
+            # Reaching SPEC_TRAIL past the last loud chunk, not just to it: the
+            # meter calls a fading syllable quiet before the VAD does, and a
+            # decode that stops at the meter's word end is not used at release.
+            new_speech = spec_to < self.last_loud + int(SPEC_TRAIL * SAMPLE_RATE) * 2 or start != spec_from
+            stale = (end - max(spec_to, start)) / 2 / SAMPLE_RATE >= SPEC_FORCE_EVERY
+            if end - start < 0.5 * SAMPLE_RATE * 2 or not (new_speech and (quiet or stale)):
+                continue
+            spec = {"start": start, "end": end, "text": None, "event": threading.Event()}
+            self.spec_running = spec
+            try:
+                spec["text"] = self.decode_piece(bytes(self.audio[start:end]), lane)
+                cut = self.find_pause(end)
+            except Exception as e:
+                log("decoding at a pause failed, the release will decode:", e)
+                return
+            finally:
+                spec["event"].set()
+            spec_from, spec_to = start, end
+            if session != self.pre_session or ticket != self.cancels:
+                return
+            self.spec_done = spec
+            if polisher is not None and not self.commanding:
+                said = [p["text"] for p in list(self.pre_pieces) if p["end"] <= start] + [spec["text"]]
+                polisher.feed(self.prepare(apply_vocabulary(" ".join(t for t in said if t)))[0])
+            if cut is None:
+                continue
+            # The piece gets a decode of its own, not a slice of the one above.
+            # Sliced by Whisper's word timings, a word just after the cut landed
+            # on both sides of it ("...should not just be a... Right" / "Right
+            # now it's"): the timings are a few hundred ms loose.
+            try:
+                text = self.decode_piece(bytes(self.audio[start:cut]), lane)
+            except Exception as e:
+                log("piece failed, the release will decode it:", e)
+                return
+            if session != self.pre_session or ticket != self.cancels:
+                return
+            self.pre_pieces.append({"start": start, "end": cut, "text": text, "checked": False})
+            self.pre_cut = cut
+            log(f"pre-transcribed piece {len(self.pre_pieces)} "
+                f"({start / 2 / SAMPLE_RATE:.1f}-{cut / 2 / SAMPLE_RATE:.1f}s): {text!r}")
+
+    def find_pause(self, end: int | None = None) -> int | None:
+        """Byte offset of a natural pause to end the next piece at, or None.
+
+        Silero VAD over everything since the last cut. The cut goes in the
+        middle of the LATEST gap that is long enough and leaves at least
+        PRE_MIN_PIECE of audio before it, so Whisper sees each piece start and
+        end in silence. The trailing gap counts too: sitting quiet for a second
+        mid-dictation is a pause, whether or not speech has resumed yet.
+        """
+        start = self.pre_cut
+        end = len(self.audio) // 2 * 2 if end is None else end
+        if (end - start) / 2 / SAMPLE_RATE < PRE_MIN_PIECE + PRE_PAUSE:
+            return None
+        spans, samples = speech_spans(bytes(self.audio[start:end]))
+        if not spans:
+            return None
+        gaps = [(a["end"], b["start"]) for a, b in zip(spans, spans[1:])]
+        gaps.append((spans[-1]["end"], samples))
+        for gap_start, gap_end in reversed(gaps):
+            if gap_start / SAMPLE_RATE < PRE_MIN_PIECE:
+                break
+            need = PRE_PAUSE if gap_start / SAMPLE_RATE < PRE_LONG_PIECE else PRE_PAUSE_LONG
+            if (gap_end - gap_start) / SAMPLE_RATE >= need:
+                return start + (gap_start + gap_end) // 2 * 2
+        return None
+
+    def decode_piece(self, raw: bytes, lane: str = "main") -> str:
+        """Decode one piece of a dictation, and decode it again if it came out wrong.
+
+        Every piece is a fresh start for Whisper, and a fresh start is where it
+        invents things. Measured on a real clip: a 31s piece of loud, clear
+        speech that opened on a quiet stretch came back as "Thank you for
+        watching." with the prompt, and as "example.com" on repeat when
+        cut shorter. Decoded WITHOUT the prompt, the same audio came back right.
+        So a piece that looks wrong is decoded once more without the prompt,
+        and whichever version looks less wrong is kept.
+        """
+        text = self.decode_span(raw, 0, lane=lane)
+        speech = sum(s["end"] - s["start"] for s in speech_spans(raw)[0]) / SAMPLE_RATE
+        if not looks_wrong(text, speech) and not echoes_prompt(text):
+            return text
+        retry = self.decode_span(raw, 0, prompt=False, lane=lane)
+        log(f"piece looked wrong ({speech:.1f}s of speech): {text[:120]!r}; "
+            f"without the prompt: {retry[:120]!r}")
+        return text if looks_wrong(retry, speech) and len(retry) <= len(text) else retry
+
+    def decode_span(self, source: bytes, start_byte: int, prompt: bool = True, lane: str = "main",
+                    lang: str | None = None, langs: list[str] | None = None) -> str:
+        """One pass over s16 samples from start_byte to the end of the buffer.
+
+        Shared by the batch path and the streaming flush: both are "this much
+        audio, one language, go", and the language rules (pinned, or the
+        per-run auto-detect) are the buffer size's business, not theirs.
+        """
+        audio = normalize(dc_block(np.frombuffer(source[start_byte:], dtype=np.int16).astype(np.float32) / 32768.0))
+        # lang and langs come from a /file caller that wants its own language
+        # rules, whatever the
+        # dictation is pinned to); None means the dictation's own.
+        forced = whisper_lang(self.lang if lang is None else lang)
+        # Serialised against every other user of the model: a streaming flush
+        # and a stop-path transcribe can overlap, and so can the /file route,
+        # and ctranslate2 with one worker queues concurrent calls anyway.
+        held = self.lanes.get(lane) or self.lanes.get("main") or Lane("main", self.model)
+        with held.lock:
+            self._tl.model, self._tl.langs = held.model, langs
+            self._tl.japanese = lang is None and "ja" in auto_langs()
+            try:
+                text = self.decode(audio, forced, prompt) if forced else self.decode_auto(audio, prompt)
+            finally:
+                self._tl.model, self._tl.langs = None, None
+                self._tl.japanese = False
+        return text
+
+    def hear(self, raw: bytes, lang: str, at: float = 0.0) -> dict:
+        """One pinned-language decode with its words, their times and how sure it was.
+
+        For a caller that decides about languages itself of a clip. `at` is where raw starts in the caller's clip, so the times are the clip's.
+        """
+        self._tl.want_words, self._tl.segments = True, []
+        try:
+            text = self.decode_span(raw, 0, lang=lang)
+            segments = self._tl.segments
+        finally:
+            self._tl.want_words, self._tl.segments = False, []
+        return {
+            "text": apply_vocabulary(text), "heard": text,
+            "logprob": round(min((x.avg_logprob for x in segments), default=0.0), 3),
+            "words": [[w.word, round(at + float(w.start), 2), round(at + float(w.end), 2),
+                       round(float(w.probability), 2)] for x in segments for w in x.words or ()],
+        }
+
+    def stretches(self, raw: bytes) -> list:
+        """[start, end] in seconds of the speech between pauses."""
+        from faster_whisper.vad import get_speech_timestamps, VadOptions
+        audio = normalize(dc_block(np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0))
+        spans = get_speech_timestamps(audio, VadOptions(
+            min_silence_duration_ms=300, min_speech_duration_ms=150, speech_pad_ms=120))
+        return [[round(x["start"] / SAMPLE_RATE, 3), round(x["end"] / SAMPLE_RATE, 3)] for x in spans]
+
+    def languages(self, raw: bytes, langs: list[str]) -> dict:
+        """How likely the audio is each of langs, out of every language Whisper knows."""
+        audio = normalize(dc_block(np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0))
+        held = self.lanes.get("main") or Lane("main", self.model)
+        with held.lock:
+            _best, _p, every = held.model.detect_language(audio=audio)
+        every = dict(every)
+        return {lang: round(float(every.get(lang, 0.0)), 3) for lang in langs}
+
+    def current_model(self):
+        """The copy decode_span picked for this thread."""
+        return getattr(self._tl, "model", None) or self.model
+
+    async def flush_stream(self, end_byte: int):
+        """Transcribe and type one streaming chunk. Runs on the event loop."""
+        ticket = self.cancels
+        try:
+            text = await asyncio.to_thread(self.decode_span, bytes(self.audio[:end_byte]), self.stream_flush)
+            if ticket != self.cancels:
+                log("stream flush dropped: dictation was cancelled")
+                return
+            text = apply_vocabulary(text)
+            self.stream_flush = end_byte
+            # Logged even when empty: a streaming session that typed nothing
+            # has to say WHY somewhere, or it reads as "did nothing at all".
+            log(f"stream flush {len(self.stream_typed) + 1} ({len(text)} chars): {text!r}")
+            if not text:
+                return
+            self.stream_typed.append(text)
+            async with self.type_lock:
+                await asyncio.to_thread(self.type_text, text, False, True)
+        except Exception as e:
+            self.last_error = str(e)
+            log("flush failed:", e)
+
+    async def finish_stream(self) -> tuple[str, str]:
+        """Close a streaming dictation: flush in flight first, then the tail.
+
+        Returns (full text for the history, tail text to type now). The tail
+        is everything since the last flush, which is usually just the last
+        sentence or two, so the stop feels as quick as a batch dictation.
+        """
+        if self.flush_task and not self.flush_task.done():
+            await self.flush_task
+        self.flush_task = None
+        tail = apply_vocabulary(await asyncio.to_thread(
+            self.decode_span, bytes(self.audio), self.stream_flush))
+        typed = " ".join(self.stream_typed + ([tail] if tail else []))
+        return typed, tail
+
+    def log_confidence(self, segments, language):
+        """Record how sure Whisper was. Do not yet act on it.
+
+        Whisper is confidently wrong, and this is the measurement that says so.
+        On a four-language recording, a segment that invented the words "because
+        I'm Muslim" out of a speaker trailing off mid-sentence scored avg_logprob
+        -0.462, while correct Japanese elsewhere in the same recording scored
+        -0.586. The invention was MORE confident than the truth.
+
+        So a threshold on this number does the opposite of what it looks like it
+        does: it flags real speech in the harder language and waves the
+        hallucination through. Japanese sits systematically lower than English
+        here (median -0.586 against -0.254), which is a property of the language
+        and the speaker's fluency in it, not of whether the words are right.
+
+        The numbers are therefore written down rather than used. A rule worth
+        having has to come from more than the one example that provoked it, and
+        this is how that evidence gets collected.
+        """
+        if not segments:
+            return
+        logprobs = [s.avg_logprob for s in segments]
+        no_speech = [s.no_speech_prob for s in segments]
+        log(f"confidence [{language}] logprob min {min(logprobs):+.3f} "
+            f"median {float(np.median(logprobs)):+.3f} "
+            f"no_speech max {max(no_speech):.3f}")
+        try:
+            with CONFIDENCE_LOG.open("a") as f:
+                for s in segments:
+                    f.write(json.dumps({
+                        "at": time.time(), "lang": language,
+                        "logprob": round(s.avg_logprob, 4),
+                        "no_speech": round(s.no_speech_prob, 4),
+                        "seconds": round(s.end - s.start, 2),
+                        "text": s.text.strip(),
+                    }) + "\n")
+        except OSError as e:
+            log("could not write confidence log:", e)
+
+    def decode(self, audio, language: str | None, prompt: bool = True) -> str:
+        """One span of audio, one language, one pass."""
+        segments, _info = self.current_model().transcribe(
+            audio,
+            language=language,
+            beam_size=5,
+            vad_filter=True,
+            # Whisper will happily loop a phrase forever when it conditions on
+            # its own previous output over near-silence. Off for dictation.
+            condition_on_previous_text=False,
+            # Punctuation and proper nouns, for free. See DEFAULT_PROMPT: the
+            # model reads this before it hears anything and writes more like it.
+            #
+            # English only, and that is not a detail. The prompt is a sentence of
+            # English, and a Japanese decode that reads it first is being pushed
+            # straight back towards English by its own conditioning.
+            initial_prompt=voicerules.whisper_prompt(INITIAL_PROMPT) if prompt and language == "en" else None,
+            word_timestamps=bool(getattr(self._tl, "want_words", False)),
+        )
+        segments = list(segments)
+        self._tl.segments = segments
+        self.log_confidence(segments, language)
+        text = " ".join(s.text.strip() for s in segments).strip()
+        if language == "en" and getattr(self._tl, "japanese", False) and japanese.find(text.split()):
+            text = self.with_japanese(audio, text, prompt)
+        return text
+
+    def with_japanese(self, audio, text: str, prompt: bool = True) -> str:
+        """An English transcript with the Japanese in it heard again as Japanese. See japanese.py.
+
+        Costs two short decodes, and only for a transcript that has some. The
+        caller holds the lane's lock.
+        """
+        try:
+            segments, _info = self.current_model().transcribe(
+                audio, language="en", beam_size=5, vad_filter=True,
+                condition_on_previous_text=False, word_timestamps=True,
+                initial_prompt=voicerules.whisper_prompt(INITIAL_PROMPT) if prompt else None)
+            words = [(w.word, w.start, w.end) for s in segments for w in s.words or ()]
+            # The timed decode is for the times. If it heard something else, the
+            # first transcript stands.
+            if word_similarity(text, "".join(w[0] for w in words)) < CHECK_AGREE:
+                log("japanese: the timed decode disagrees, leaving the Latin letters")
+                return text
+            out = japanese.splice(words, lambda a, b: self.hear_japanese(self.current_model(), audio, a, b))
+        except Exception as e:
+            log("japanese: failed, leaving the Latin letters:", e)
+            return text
+        log(f"japanese: {text[-120:]!r} -> {out[-120:]!r}")
+        return out
+
+    @staticmethod
+    def hear_japanese(model, audio, start: float, end: float) -> str:
+        segments, _info = model.transcribe(
+            audio[int(start * SAMPLE_RATE):int(end * SAMPLE_RATE)], language="ja", beam_size=5,
+            vad_filter=True, condition_on_previous_text=False)
+        return " ".join(s.text.strip() for s in segments).strip()
+
+    def language_runs(self, audio) -> list:
+        """[start, end, language] over the audio, one entry per stretch of one
+        language.
+
+        Whisper tags ONE language per call and has no idea it might be wrong.
+        Measured: twelve seconds of English followed by twelve of
+        Japanese was tagged 'ja' at p=0.64, the English was TRANSLATED into
+        Japanese, and the real Japanese was dropped entirely. Handed the same two
+        halves separately it got both right, at p=0.98 and p=1.00.
+
+        faster-whisper's `multilingual=True` does not fix this. It is read only
+        by BatchedInferencePipeline; WhisperModel.transcribe stores it in its
+        options and never looks at it again, so on this path it is a no-op.
+        Verified rather than assumed: output is byte-identical with it on and
+        off.
+
+        So the split is done here. Detection is an encoder pass and cheap;
+        decoding is autoregressive and is not. Consecutive blocks that agree on a
+        language are therefore merged back into one run and decoded together,
+        which means a monolingual recording, the overwhelmingly common case,
+        still costs exactly one decode.
+        """
+        from faster_whisper.vad import get_speech_timestamps, VadOptions
+        spans = get_speech_timestamps(audio, VadOptions(
+            # The default is 2000ms, which only ever splits between paragraphs.
+            # A language switch happens at a sentence pause.
+            min_silence_duration_ms=SPLIT_SILENCE_MS,
+            min_speech_duration_ms=200,
+            speech_pad_ms=200,
+        ))
+        runs, previous = [], None
+        for span in spans:
+            block = audio[span["start"]:span["end"]]
+            language = previous
+            # Short blocks are where detection is least reliable and a wrong
+            # answer is most contagious, so they inherit rather than vote. The
+            # language is sticky: it takes a confident detection to change it,
+            # which stops one muttered word flipping the rest of a sentence.
+            if previous is None or len(block) / SAMPLE_RATE >= MIN_DETECT_BLOCK_S:
+                detected, probability = self.detect_allowed(block)
+                if previous is None or probability >= LANGUAGE_SWITCH_P:
+                    language = detected
+            if runs and runs[-1][2] == language:
+                runs[-1][1] = span["end"]
+            else:
+                runs.append([span["start"], span["end"], language])
+            previous = language
+        return runs
+
+    def detect_allowed(self, block) -> tuple[str, float]:
+        """Best language inside auto_langs(), probability renormalised over them."""
+        detected, probability, all_probs = self.current_model().detect_language(audio=block)
+        langs = getattr(self._tl, "langs", None) or auto_langs()
+        if not langs:
+            return detected, probability
+        allowed = [(lang, p) for lang, p in all_probs if lang in langs]
+        total = sum(p for _, p in allowed)
+        if not allowed or total <= 0:
+            return langs[0], 0.0
+        lang, p = max(allowed, key=lambda lp: lp[1])
+        if lang != detected:
+            log(f"detected {detected} ({probability:.2f}), using {lang} ({p / total:.2f})")
+        return lang, p / total
+
+    def decode_auto(self, audio, prompt: bool = True) -> str:
+        """Transcribe without being told the language, one run at a time."""
+        runs = self.language_runs(audio)
+        if not runs:
+            return ""
+        if len(runs) == 1:
+            # Decode the WHOLE clip, not just its speech span: a recording that
+            # did not need the split must not pay for it, and this is then the
+            # same single call it has always been, with the language pinned.
+            return self.decode(audio, runs[0][2], prompt)
+        log("multilingual:", " ".join(
+            f"{lang}@{start / SAMPLE_RATE:.1f}s" for start, _end, lang in runs))
+        return " ".join(part for part in (
+            self.decode(audio[start:end], lang, prompt) for start, end, lang in runs
+        ) if part).strip()
+
+    # ---------- held keys ----------
+    #
+    # Hyprland matches keybinds against the modifiers accumulated across ALL
+    # keyboards, not just the one that sent the key. So a character injected by
+    # wtype while SUPER+SHIFT is still physically down arrives as
+    # SUPER+SHIFT+<letter> and runs whatever that chord is bound to: retyping
+    # "This is a test" under a held SUPER+SHIFT fired the T, S and C binds, which
+    # is windows moving and the screenshot picker opening, over and over. The
+    # focused app sees the modifiers too, so a held Shift would additionally have
+    # typed the whole paragraph in capitals.
+    #
+    # The trigger is a chord, so this is not an edge case: on a retype the key is
+    # still down at the instant the daemon is asked to type. Wait for the hands
+    # to come off first.
+
+    @staticmethod
+    def eviocgkey(length: int) -> int:
+        """_IOC(_IOC_READ, 'E', 0x18, length) - read a device's key state."""
+        return (2 << 30) | (length << 16) | (ord("E") << 8) | 0x18
+
+    # Only the keyboard block. BTN_* codes start at 0x100 and cover things a
+    # device can legitimately hold down forever (a lid, a tablet tool, a "video
+    # bus" button), and a stuck bit up there must not be able to stall typing.
+    KEY_BITMAP_BYTES = 256 // 8
+
+    @staticmethod
+    def open_inputs() -> list[int]:
+        fds = []
+        for path in glob.glob("/dev/input/event*"):
+            try:
+                fds.append(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+        return fds
+
+    def keys_held(self, fds):
+        """True/False if any input device could be read, None if none could."""
+        readable = False
+        for fd in fds:
+            try:
+                bitmap = fcntl.ioctl(fd, self.eviocgkey(self.KEY_BITMAP_BYTES),
+                                     bytes(self.KEY_BITMAP_BYTES))
+            except OSError:
+                continue
+            readable = True
+            if any(bitmap):
+                return True
+        return False if readable else None
+
+    async def wait_for_release(self):
+        """Block until nothing is held down, so injected keys land clean."""
+        fds = await asyncio.to_thread(self.open_inputs)
+        try:
+            held = self.keys_held(fds)
+            if held is None:
+                # No readable input device: /dev/input is root:input 660 and this
+                # runs as the user. Without the udev rule there is nothing to poll,
+                # so fall back to a grace period and accept the race.
+                await asyncio.sleep(KEY_RELEASE_FALLBACK)
+                return
+            waited = time.monotonic()
+            deadline = waited + KEY_RELEASE_TIMEOUT
+            while held and time.monotonic() < deadline:
+                await asyncio.sleep(KEY_POLL_INTERVAL)
+                held = self.keys_held(fds)
+        finally:
+            close_later(fds)
+        if held:
+            log(f"keys still down after {KEY_RELEASE_TIMEOUT}s, typing anyway")
+        elif time.monotonic() - waited > KEY_POLL_INTERVAL:
+            log(f"waited {time.monotonic() - waited:.2f}s for keys to come up")
+        await asyncio.sleep(KEY_RELEASE_SETTLE)
+
+    # ---------- output ----------
+
+    def type_text(self, text: str, force_type: bool = False, separate: bool = False,
+                  exact: bool = False, enter: bool = False):
+        """Get the text into the focused window, by whichever of the two routes it takes.
+
+        Pasting is the default and typing is the exception; see wants_typing()
+        for what the exception is and why the test leans the way it does. The
+        window is asked for ONCE, here, so both routes are talking about the
+        same window and a focus change mid-paste cannot split the decision from
+        what it was decided about.
+
+        force_type is the retype key saying it does not care what the window is.
+        See retype_last: that key exists for the times the clever answer was the
+        wrong answer, so it is deliberately not clever.
+
+        separate is streaming saying "this chunk continues a sentence whose
+        earlier words went in minutes ago", so the continuation space applies
+        even when the clock says the last type was long ago.
+
+        exact is for text that is already what it should be (a command's result,
+        an undo): no continuation space and no rules. enter presses Enter after it.
+        """
+        text = text.strip()
+        self.typed_exact, self.typed_into = "", {}
+        self.stop_learning()
+        if not text:
+            if enter:
+                fix_wayland_display()
+                self.press_enter()
+            return
+        gap = time.monotonic() - self.last_typed_at
+        window = desktop.active_window()
+        box = field.focused(window)
+        if not exact and box.known and box.before is not None:
+            # What is really before the cursor beats the guess from the clock.
+            text = field.fit(text, box.before) if box.before else text
+        elif not exact and (separate or gap < CONTINUATION_WINDOW) and text[0] not in ",.!?;:":
+            text = " " + text
+        self.last_typed_at = time.monotonic()
+        # Immediately before the commands that need it, because the daemon can
+        # outlive, and can start ahead of, the compositor it talks to.
+        fix_wayland_display()
+
+        # The custom rules, here because only now is
+        # the window known.
+        if not exact:
+            text = voicerules.apply_rules(text, voicerules.Context.from_window(window, self.lang))
+        # A rule can drop everything, e.g. a chunk that was only Whisper's
+        # "Thank you for watching." Typing the leftover space would be noise.
+        if not text.strip():
+            log("rules left nothing to type")
+            return
+        self.typed_exact, self.typed_into = text, window
+        output = gmedia.load_settings()["output"]
+        if output == "copy" and not force_type:
+            self.copy_text(text)
+            return
+        elif force_type or output == "type" or (output == "auto" and wants_typing(window)):
+            self.keystroke_text(text)
+        else:
+            self.paste_text(text, window)
+        if enter:
+            self.press_enter()
+        elif not exact and box.known and box.editable and not box.secret and gmedia.load_settings()["learn"]:
+            self.learning = threading.Event()
+            threading.Thread(target=self.learn_from, args=(text, box, self.learning), daemon=True).start()
+
+    def stop_learning(self):
+        if self.learning is not None:
+            self.learning.set()
+            self.learning = None
+
+    def learn_from(self, text, box, stop):
+        """Follow the box for a while: a word the user fixes there is spelled so next time."""
+        try:
+            learn.watch(text, box, stop)
+        except Exception as e:
+            log("stopped following the text box:", e)
+
+    def press_enter(self):
+        # After the paste has been read, or a chat sends the message without it.
+        time.sleep(0.05)
+        for command in (["ydotool", "key", "28:1", "28:0"], ["wtype", "-k", "Return"]):
+            try:
+                subprocess.run(command, check=True, timeout=5)
+                return
+            except Exception as e:
+                log(f"{command[0]} could not press Enter:", e)
+
+    def copy_text(self, text: str):
+        """Output "copy": the text goes on the clipboard and nowhere else."""
+        try:
+            self.copy(text.strip())
+        except Exception as e:
+            log("wl-copy failed, nothing copied:", e)
+
+    def copy(self, text: str, rich: bool = True):
+        """Text on the clipboard, a list also as a real one for the apps that take it."""
+        listed = richtext.html(text) if rich else None
+        if listed:
+            try:
+                richtext.offer(text, listed)
+                return
+            except OSError as e:
+                log("list goes in as plain text:", e)
+        subprocess.run(["wl-copy", "--", text], check=True, timeout=5)
+
+    def clipboard_snapshot(self):
+        """What is on the clipboard right now, so it can be put back afterwards.
+
+        Returns (mime, bytes); CLIP_EMPTY for a clipboard that genuinely held
+        nothing; None for "could not tell".
+
+        THE LAST TWO MUST NOT BE THE SAME VALUE, and conflating them is a way to
+        destroy exactly what this function exists to protect: "there was nothing"
+        restores as a clear, and if a failed READ also said "nothing" then any
+        hiccup reading the clipboard would empty a clipboard that was full. So an
+        unknown restores as nothing at all, which leaves the transcript sitting
+        there - visibly wrong, and recoverable, which a wipe is not.
+
+        THE FIRST TYPE OFFERED, not text: a source lists its types in its own
+        order of preference, so the first one is what it would rather you took,
+        and reading text/plain off a copied PNG would put back a filename where
+        a picture used to be.
+
+        Every read is bounded. A selection is served by the process that owns it
+        over a pipe opened per request, so if that owner has gone the read never
+        returns at all; scripts/clip-record.sh in the shell carries the same
+        guard for the same measured reason.
+        """
+        try:
+            listing = subprocess.run(["wl-paste", "--list-types"], timeout=2,
+                                     capture_output=True, text=True)
+            types = [t.strip() for t in listing.stdout.splitlines() if t.strip()]
+            if not types:
+                return CLIP_EMPTY
+            # --no-newline, and it is load-bearing rather than tidy: wl-paste
+            # APPENDS a newline to text unless told not to, so a snapshot taken
+            # without it puts back one byte more than it took, and the clipboard
+            # grows a newline per dictation. It does not strip a newline the
+            # content genuinely ends with; measured both ways.
+            held = subprocess.run(["wl-paste", "--no-newline", "--type", types[0]],
+                                  timeout=5, capture_output=True)
+            if held.returncode != 0 or not held.stdout:
+                return None
+            if len(held.stdout) > CLIP_RESTORE_MAX:
+                log(f"clipboard holds {len(held.stdout)} bytes of {types[0]}; too big to put back")
+                return None
+            return (types[0], held.stdout)
+        except Exception as e:
+            log("could not read the clipboard to put it back:", e)
+            return None
+
+    def clipboard_restore(self, saved):
+        """Put back what the paste borrowed the clipboard for."""
+        if saved is None:
+            # Nothing was successfully taken, so there is nothing truthful to put
+            # back. Leaving the transcript is the wrong state; clearing would be
+            # the wrong state AND would have thrown away whatever was there.
+            log("clipboard could not be read earlier, so it is left as it is")
+            return
+        try:
+            if saved is CLIP_EMPTY:
+                subprocess.run(["wl-copy", "--clear"], check=True, timeout=5)
+                log("clipboard put back: it was empty")
+                return
+            mime, data = saved
+            # No --trim-newline: the bytes go back exactly as they came out, or
+            # a copied line loses its ending by having passed through here.
+            subprocess.run(["wl-copy", "--type", mime], input=data, check=True, timeout=5)
+            log(f"clipboard put back: {len(data)} bytes of {mime}")
+        except Exception as e:
+            log("could not put the clipboard back:", e)
+
+    def paste_text(self, text: str, window: dict = None):
+        """Put the text on the clipboard and paste it with ONE keystroke.
+
+        This used to be `wtype -d 2`, which synthesises a key event per
+        character, and both of its failure modes are real rather than
+        theoretical:
+
+          - it is slow in a way you feel. A long transcript took EIGHT SECONDS
+            to land, during which the words crawl in and anything you type
+            yourself interleaves with them. A paste is one event pair no matter
+            how long the text is.
+          - under load the compositor drops synthetic events, spaces worst of
+            all, so a paragraph arrives run-together ("thisisatest"). A paste
+            carries every space, newline and non-ASCII character exactly.
+
+        THE CLIPBOARD IS BORROWED AND GIVEN BACK, which it did not used to be.
+        It used to be left holding the transcript on the argument that the text
+        just pasted is worth having; but the clipboard is not this program's to
+        spend. Somebody dictating a sentence into a message is very often part
+        way through moving something else with the clipboard, and every
+        dictation silently threw that away. The transcript is not lost by being
+        put back: it is in the history file the shell's speech tab reads, which
+        is where a spoken thing belongs, and `voice retype` still has it too.
+        """
+        # Taken BEFORE the transcript goes on, or the snapshot is of ourselves.
+        t0 = time.monotonic()
+        # Read during the transcribe by stop_listening when it could be: a
+        # copied picture is megabytes, and reading it here was time the user
+        # spent looking at an empty window.
+        saved, self.clip_prefetch = self.clip_prefetch, None
+        if saved is None:
+            saved = self.clipboard_snapshot()
+        t1 = time.monotonic()
+        try:
+            # A terminal has no lists to make of it.
+            self.copy(text, rich=not wants_shift(window or {}))
+        except Exception as e:
+            log("wl-copy failed, nothing to paste:", e)
+            return
+        # Nothing is held down by the time this runs: type_with_phase waits for
+        # the chord to come up first (see wait_for_release), which matters
+        # more for a paste than for typing, because Ctrl+V under a still-held SUPER
+        # is a Hyprland chord rather than a paste and the text is simply eaten.
+        # WHICH CHORD, asked of the window the text is going into rather than
+        # assumed to be the one that works everywhere. It is not.
+        shift = wants_shift(window or {})
+        try:
+            for paste in paste_chords(shift):
+                try:
+                    subprocess.run(paste, check=True, timeout=5)
+                    self.text_at = time.monotonic()
+                    log(f"pasted ({'ctrl+shift+v' if shift else 'ctrl+v'}) after clipboard read "
+                        f"{(t1 - t0) * 1000:.0f}ms, copy+chord {(self.text_at - t1) * 1000:.0f}ms:", repr(text))
+                    break
+                except Exception as e:
+                    log(f"{paste[0]} paste failed:", e)
+            else:
+                log("nothing could send the paste chord; the transcript is in the history")
+            # The paste is a key event; the application reads the selection a
+            # moment later and on its own schedule, so the transcript has to
+            # still be there when it does.
+            time.sleep(CLIP_RESTORE_DELAY)
+        finally:
+            # In a finally because the clipboard is borrowed: an exception on the
+            # way out is not a reason to keep somebody else's property.
+            self.clipboard_restore(saved)
+
+    def keystroke_text(self, text: str):
+        """Type the text one key at a time, for the windows a paste cannot reach.
+
+        ydotool FIRST, and wtype only if it is missing or broken, which is the
+        opposite order to the paste above and is the whole reason this route
+        exists. wtype synthesises through the Wayland virtual-keyboard protocol,
+        so what arrives is a compositor-level key event that a game reading raw
+        evdev, or holding a pointer grab, never sees. ydotool writes to a uinput
+        device, so the kernel presents it as a keyboard and everything that reads
+        a keyboard at all reads this.
+
+        The clipboard is not touched on this route at all. It used to be loaded
+        first as a recovery path for a typed sentence arriving mangled, which is
+        a real risk here in a way it is not on the paste path; but the same
+        sentence is in the history file the shell's speech tab reads, and taking
+        somebody's clipboard to duplicate something they already have is not a
+        trade worth making.
+        """
+        # A typed newline is the Enter key, which sends a half-finished message.
+        text = re.sub(r"\s*\n\s*", " ", text)
+        self.typed_exact = text
+        # Read from stdin rather than argv: ydotool unescapes its arguments, so a
+        # transcript containing a backslash would be typed as something else, and
+        # one starting with a dash would be read as a flag.
+        attempts = (
+            (["ydotool", "type", "-d", str(TYPE_KEY_DELAY), "-H", str(TYPE_KEY_HOLD), "-f", "-"],
+             text.encode()),
+            (["wtype", "-d", str(TYPE_KEY_DELAY), "-"], text.encode()),
+        )
+        # Typing starts landing as soon as the command runs.
+        self.text_at = time.monotonic()
+        for command, payload in attempts:
+            try:
+                subprocess.run(command, input=payload, check=True,
+                               timeout=max(15, len(text) * TYPE_KEY_DELAY / 1000 * 3))
+                log("typed:", repr(text))
+                return
+            except Exception as e:
+                log(f"{command[0]} typing failed:", e)
+        log("nothing could type; the text is on the clipboard")
+
+    # (There is deliberately no notify(). Desktop notifications were how this
+    #  reported itself before the shell had an indicator; they stacked up in the
+    #  corner, sat over whatever was underneath, and said in a popup what the
+    #  shell can say in its own chassis. Every former notification is now a
+    #  phase on the event socket.)
+
+    # ---------- control plane ----------
+
+    async def start_listening(self, streaming: bool = False, command: bool = False):
+        if self.listening or self.rescuing:
+            return
+        self.listening = True
+        # First, before the recorder: the music should stop the moment the key
+        # goes down. It runs on its own thread, so it costs the recording nothing.
+        if self.media_try:
+            # A dictation started inside a "try it": its release is the try's now.
+            self.media_try.cancel()
+            self.media_try = None
+        self.media.hold()
+        self.streaming = streaming
+        self.stream_flush = 0
+        self.stream_typed = []
+        self.flush_task = None
+        self.recent_levels.clear()
+        self.pre_session += 1
+        self.pre_pieces = []
+        self.pre_cut = 0
+        self.spec_done = self.spec_running = None
+        self.last_loud = 0
+        if not self.escape.open():
+            log("no keyboard readable: a cancel from the ESC bind cannot be checked")
+        self.commanding = command
+        self.stop_learning()
+        if self.polisher is not None:
+            self.polisher.close()
+            self.polisher = None
+        if not streaming:
+            self.press_window = desktop.active_window()
+            if not command:
+                self.polisher = polish.Polisher(gmedia.load_settings()["cleanup"]["level"])
+        self.start_recording()
+        if not streaming:
+            threading.Thread(target=self._dictate,
+                             args=(self.recorder, self.pre_session, self.cancels), daemon=True).start()
+            if whisper_lang(self.lang) and CHECK_EVERY > 0:
+                threading.Thread(target=self._check_context,
+                                 args=(self.recorder, self.pre_session), daemon=True).start()
+        self.set_phase("listening", level=0.0)
+
+    async def stop_listening(self):
+        if not self.listening:
+            return
+        self.listening = False
+        released_at = time.monotonic()
+        streaming = self.streaming
+        self.streaming = False
+        ticket = self.cancels
+        duration = await asyncio.to_thread(self.stop_recording)
+        self.escape.close()
+        # After the recorder has stopped, so not a note of the music lands in
+        # the tail of the clip.
+        self.media.release()
+        stopped_ms = (time.monotonic() - released_at) * 1000
+        if duration < MIN_RECORDING_SECONDS:
+            log(f"ignoring {duration:.2f}s recording (below {MIN_RECORDING_SECONDS}s)")
+            self.set_phase("idle")
+            return
+
+        self.set_phase("processing")
+        t0 = time.monotonic()
+        self.text_at = 0.0
+        clip = None if streaming else asyncio.ensure_future(asyncio.to_thread(self.clipboard_snapshot))
+        try:
+            if streaming:
+                # The flushes did the bulk already; the tail is what is left.
+                text, tail = await self.finish_stream()
+                to_type = tail
+            else:
+                text = await asyncio.to_thread(self.transcribe)
+                to_type = text
+        except Exception as e:
+            self.last_error = str(e)
+            log("transcribe failed:", e)
+            self.set_phase("idle")
+            return
+        if ticket != self.cancels:
+            # Not typed, but kept: `voice restore` types it without decoding again.
+            take = self.cancelled_take
+            if take is not None and take.get("ticket") == ticket + 1:
+                take["text"], take["to_type"] = text, to_type
+                self.save_state()
+            log(f"{duration:.1f}s audio not typed: cancelled while processing (kept for voice restore)")
+            return
+        elapsed = time.monotonic() - t0
+        log(f"{duration:.1f}s audio -> {elapsed:.1f}s transcribe "
+            f"({duration/elapsed:.1f}x realtime): {text!r}")
+        raw, enter = text, False
+        instruction = None if streaming else text if self.commanding else commands.spoken_command(text)
+        if instruction:
+            if clip is not None:
+                await clip
+            await self.run_command(instruction, ticket, self.last_clip)
+            return
+        if not streaming:
+            text, enter = await asyncio.to_thread(self.cleaned, text, self.polisher)
+            to_type = text
+            if ticket != self.cancels:
+                take = self.cancelled_take
+                if take is not None and take.get("ticket") == ticket + 1:
+                    take["text"], take["to_type"] = text, text
+                    self.save_state()
+                log("cancelled during the cleanup (kept for voice restore)")
+                return
+        self.last_text = text
+        if self.cancelled_take is not None:
+            # Something newer was said: retype means this now, restore still
+            # means the cancelled one.
+            self.cancelled_take["newest"] = False
+        self.save_state()
+        # Kept whether or not typing it works. The Wayland-display bug typed
+        # nothing for three dictations while transcribing them perfectly, and
+        # under this line those would still have been recoverable from the panel.
+        self.remember(text, raw=raw, clip=self.last_clip)
+
+        if not to_type and not enter:
+            # Streaming with nothing new since the last flush: it is all
+            # already on the page, so there is nothing left to do.
+            self.set_phase("idle")
+            return
+
+        if clip is not None:
+            self.clip_prefetch = await clip
+        await self.type_with_phase(to_type, separate=streaming, released_at=released_at,
+                                   **({"enter": True} if enter else {}))
+        if not streaming:
+            self.last_insert = {"window": self.typed_into, "typed": self.typed_exact,
+                                "other": raw, "at": time.time()}
+            threading.Thread(target=self.count, args=(duration, raw, self.typed_exact, self.last_clip,
+                                                      bytes(self.audio)), daemon=True).start()
+        # Unused when the text went in by keystrokes; never let it reach a later paste.
+        self.clip_prefetch = None
+        log(f"release to text in {self.typed_ms:.0f}ms (recorder stop {stopped_ms:.0f}ms, "
+            f"transcribe {elapsed * 1000:.0f}ms)")
+
+    def count(self, seconds, raw, final, clip, audio):
+        """This dictation in the speech statistics."""
+        try:
+            import speechstats
+            speechstats.record(time.time() - seconds, seconds, raw, final,
+                               str(self.typed_into.get("class") or ""), self.lang, clip, speech_spans(audio)[0])
+        except Exception as e:
+            log("not counted in the statistics:", e)
+
+    def can_cancel(self) -> bool:
+        return not self.rescuing
+
+    def begin_cancel(self, who: str = "unknown") -> bool:
+        """Stop the dictation in hand without typing it, and keep it for later.
+
+        Nothing is typed. The audio is saved as a clip like any other stop, and
+        the pieces already transcribed are kept with it, so `voice restore`
+        can finish the transcription and type it. Cancel means "not now, not
+        here", never "destroy what I said": ESC once lost 50 seconds.
+
+        Synchronous on purpose, so the request can answer whether there was
+        anything to cancel, and so a toggle that arrives right behind it finds
+        the dictation already over instead of stopping it into the window.
+        Allowed while listening and while processing; once typing has begun
+        the text is already on its way into the window.
+        """
+        if not self.can_cancel():
+            return False
+        if not self.listening and (self.phase != "processing" or self.restoring):
+            return False
+        was_listening = self.listening
+        self.escape.close()
+        kept = self.keep_cancelled(was_listening)
+        self.cancels += 1
+        self.listening = False
+        self.media.release()
+        self.streaming = False
+        # Detached here rather than in finish_cancel, so the reader stops
+        # appending at once and a new press can start a fresh recorder while
+        # this one is still shutting down.
+        proc, self.recorder = self.recorder, None
+        reader, self.reader = self.reader, None
+        self.phase = "idle"
+        self.level = 0.0
+        # typed says whether any of this dictation already reached the window:
+        # a streaming chunk is counted as it starts typing, so a chunk caught
+        # mid-paste counts as typed. The shell says "nothing typed" only when
+        # this is false.
+        typed = bool(self.stream_typed)
+        # kept says THIS dictation is the one `voice restore` would type, so the
+        # shell never offers to restore an older one.
+        self.emit(cancelled=True, typed=typed, kept=kept)
+        log(f"dictation cancelled by {who} ({'some already typed' if typed else 'nothing typed'}), "
+            f"kept for voice restore")
+        asyncio.create_task(self.finish_cancel(proc, reader))
+        return True
+
+    def keep_cancelled(self, listening: bool) -> bool:
+        """Make the dictation being cancelled the one `voice restore` brings back.
+
+        While listening the reader is about to be cut off, so the buffer is
+        complete enough here; the clip is written on a thread. While
+        processing, the stop path saved the clip already and will hand over
+        its finished text (see stop_listening).
+
+        A take shorter than a real dictation (an ESC right after the key)
+        does not replace the one already kept.
+        """
+        audio = bytes(self.audio)
+        if (len(audio) / 2 / SAMPLE_RATE < MIN_RECORDING_SECONDS
+                and not self.pre_pieces and not self.stream_typed):
+            return False
+        # stop_listening clears self.streaming before it transcribes, so a
+        # stream cancelled while processing is known by what it already did.
+        if self.streaming or self.stream_typed or self.stream_flush:
+            pieces, start, typed = [], self.stream_flush, list(self.stream_typed)
+        else:
+            done = list(self.pre_pieces)
+            pieces = [p["text"] for p in done]
+            start, typed = (done[-1]["end"] if done else 0), []
+        clip = self.spawn_clip(audio) if listening else self.last_clip
+        self.cancelled_take = {
+            "clip": clip, "at": time.time(), "pieces": pieces, "from": start,
+            "typed": typed, "text": None, "to_type": None, "newest": True,
+            "ticket": self.cancels + 1, "audio": audio,
+        }
+        self.save_state()
+        log(f"kept cancelled dictation: {len(audio) / 2 / SAMPLE_RATE:.1f}s, "
+            f"{len(pieces)} pieces already transcribed, clip {clip}")
+        return True
+
+    def finish_take(self, take: dict) -> tuple[str, str]:
+        """Finish transcribing a cancelled dictation: (text for history, text to type).
+
+        Only what the pieces did not cover is decoded. A streaming take had
+        some of its text typed already, so only the rest is typed now.
+        """
+        if take.get("text") is not None:
+            return take["text"], take["to_type"] if take.get("to_type") is not None else take["text"]
+        audio = take.get("audio")
+        if audio is None:
+            audio = read_clip(take["clip"])
+        if self.model is None:
+            self.model_ready.wait(timeout=120)
+        rest = audio[take["from"]:]
+        tail = ""
+        if len(rest) / 2 / SAMPLE_RATE >= MIN_RECORDING_SECONDS:
+            if self.model is None:
+                raise RuntimeError("the model is not loaded; the dictation stays kept")
+            tail = self.decode_piece(rest)
+        new = apply_vocabulary(" ".join(t for t in take["pieces"] + [tail] if t))
+        return " ".join(t for t in take["typed"] + [new] if t), new
+
+    async def restore_cancelled(self, why: str = "restore"):
+        """Type the kept cancelled dictation, finishing its transcription first."""
+        take = self.cancelled_take
+        if take is None or self.listening or self.restoring:
+            return
+        self.restoring = True
+        self.set_phase("processing")
+        try:
+            text, to_type = await asyncio.to_thread(self.finish_take, take)
+        except Exception as e:
+            self.last_error = str(e)
+            log("could not restore the cancelled dictation:", e)
+            # Still kept for `voice restore`, but retype goes back to last_text
+            # rather than failing the same way on every press.
+            take["newest"] = False
+            self.save_state()
+            self.restoring = False
+            self.set_phase("idle")
+            return
+        self.restoring = False
+        if self.cancelled_take is take:
+            self.cancelled_take = None
+        log(f"{why}: cancelled dictation back: {text!r}")
+        if text:
+            if to_type == text and not take["typed"]:
+                raw = text
+                text = to_type = (await asyncio.to_thread(self.cleaned, text, None, 6.0))[0]
+                self.remember(text, raw=raw, clip=take.get("clip"))
+            else:
+                self.remember(text, clip=take.get("clip"))
+            self.last_text = text
+        self.save_state()
+        if not to_type or self.listening:
+            # A new dictation started meanwhile: the text waits in retype.
+            if not self.listening:
+                self.set_phase("idle")
+            return
+        await self.type_with_phase(to_type, force_type=True)
+
+    async def finish_cancel(self, proc, reader):
+        def work():
+            if proc and proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if proc:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            if reader:
+                reader.join(timeout=2)
+        await asyncio.to_thread(work)
+
+    async def type_with_phase(self, text: str, force_type: bool = False, separate: bool = False,
+                              released_at: float | None = None, exact: bool = False, enter: bool = False):
+        """Type into the focused window while the shell shows the typing phase.
+
+        The phase is claimed with a sequence number and only released by the last
+        claimant. A dictation ends in one call so this changes nothing there, but
+        a retype can be fired as fast as the key repeats, and without this each
+        press would drop the pill back to idle 0.45s later while the next press
+        was already pulling it out again: the indicator flapped once per press.
+        """
+        await self.wait_for_release()
+        self.type_seq += 1
+        seq = self.type_seq
+        self.set_phase("typing")
+        typed_at = time.monotonic()
+        # Serialised: two overlapping pastes would race the clipboard, and the
+        # second wl-copy could replace the text the first one is about to send.
+        async with self.type_lock:
+            await asyncio.to_thread(self.type_text, text, force_type, separate, exact, enter)
+        if released_at is not None:
+            self.typed_ms = ((self.text_at or time.monotonic()) - released_at) * 1000
+        # Keep the typing phase up long enough to be seen even when wtype
+        # finished in 40ms, so the sequence reads as three steps rather than
+        # two and a flicker.
+        remaining = MIN_TYPING_PHASE - (time.monotonic() - typed_at)
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+        # A later press owns the phase now; it will do the drop when it settles.
+        if seq == self.type_seq and not self.listening:
+            self.set_phase("idle")
+
+    async def retype_last(self):
+        """Type the last transcription again, wherever focus is now.
+
+        No microphone, no Whisper: this is purely a replay of self.last_text, so
+        it costs nothing and always produces exactly what was produced before.
+        Its whole reason to exist is the miss - focus was on the wrong window,
+        the field ate the text, an undo went too far - and having to say a long
+        paragraph over again is the expensive part of dictation, not the typing.
+
+        IT ALWAYS TYPES, and never pastes, whatever the window is. That is not an
+        oversight to be optimised later, it is the point of the key. The paste
+        route is the fast one and it is the one that can silently do nothing: it
+        depends on the window being recognised, on the chord being the one that
+        window listens for, and on the application reading the clipboard when it
+        is told to. Every one of those has already failed here at least once. So
+        the second key is the one with nothing to be clever about: keystrokes,
+        one at a time, through the uinput device, which is what the machine does
+        when a person types and is therefore the last thing left that can work
+        when the first route has not.
+        """
+        if self.listening:
+            return
+        take = self.cancelled_take
+        if take is not None and take.get("newest"):
+            # The last thing said was cancelled: that is what to type again.
+            await self.restore_cancelled("retype")
+            return
+        if not self.last_text:
+            return
+        log("retyping:", repr(self.last_text))
+        await self.type_with_phase(self.last_text, force_type=True)
+
+    def status(self) -> dict:
+        return {
+            "backend": "whisper",
+            "phase": self.phase,
+            "listening": self.listening,
+            "streaming": self.streaming,
+            "cancel": self.can_cancel(),
+            "lang": self.lang,
+            "languages": auto_langs(),
+            "model": WHISPER_MODEL,
+            "device": WHISPER_DEVICE,
+            "compute": WHISPER_COMPUTE,
+            "model_ready": self.model_ready.is_set() and self.model is not None,
+            "vocabulary": str(voicerules.VOCAB_FILE),
+            "last_text": self.last_text,
+            "restore": self.cancelled_take is not None,
+            "last_error": self.last_error,
+        }
+
+    def process_request(self, connection, request):
+        path = request.path.split("?")[0]
+
+        if request.headers.get("X-Gvoice-Token") != self.token:
+            return self.text(HTTPStatus.FORBIDDEN, "bad token\n")
+
+        if path.startswith("/api/"):
+            return self.api(path, request)
+
+        if path == "/start":
+            asyncio.create_task(self.start_listening())
+            return self.text(HTTPStatus.OK, "listening\n")
+        if path == "/stop":
+            asyncio.create_task(self.stop_listening())
+            return self.text(HTTPStatus.OK, "stopped\n")
+        if path == "/toggle":
+            asyncio.create_task(
+                self.stop_listening() if self.listening else self.start_listening()
+            )
+            return self.text(HTTPStatus.OK, "toggled\n")
+        if path == "/stream":
+            # Streaming dictation: same mic, same stop key, but the text is
+            # transcribed and typed at pauses while you talk. Either stop key
+            # stops either kind, so the second tap always ends the session.
+            asyncio.create_task(
+                self.stop_listening() if self.listening else self.start_listening(streaming=True)
+            )
+            return self.text(HTTPStatus.OK, "toggled\n")
+        if path == "/command":
+            # The same recording, but what is said is an instruction.
+            asyncio.create_task(
+                self.stop_listening() if self.listening else self.start_listening(command=True)
+            )
+            return self.text(HTTPStatus.OK, "toggled\n")
+        if path == "/undo":
+            if self.listening:
+                return self.text(HTTPStatus.CONFLICT, "busy recording\n")
+            if not self.last_insert:
+                self.notice("Nothing to undo")
+                return self.text(HTTPStatus.NOT_FOUND, "nothing to undo\n")
+            asyncio.create_task(self.undo())
+            return self.text(HTTPStatus.OK, "swapped\n")
+        if path.startswith("/rewrite/"):
+            name = unquote(path.split("/rewrite/", 1)[1])
+            rewrite = next((r for r in commands.rewrites() if r["name"].lower() == name.lower()), None)
+            if rewrite is None:
+                return self.text(HTTPStatus.NOT_FOUND, "no such rewrite\n")
+            if self.listening or self.phase != "idle":
+                return self.text(HTTPStatus.CONFLICT, "busy dictating\n")
+            self.set_phase("processing")
+            asyncio.create_task(self.run_command(rewrite["prompt"], self.cancels))
+            return self.text(HTTPStatus.OK, "rewriting\n")
+        if path == "/cancel":
+            return self.cancel_request(request)
+        if path == "/retype":
+            if self.listening:
+                return self.text(HTTPStatus.CONFLICT, "busy recording\n")
+            take = self.cancelled_take
+            if take is not None and take.get("newest"):
+                if self.restoring:
+                    return self.text(HTTPStatus.CONFLICT, "already restoring\n")
+                asyncio.create_task(self.retype_last())
+                return self.text(HTTPStatus.OK, "restoring the cancelled dictation\n")
+            if not self.last_text:
+                return self.text(HTTPStatus.NOT_FOUND, "nothing to retype\n")
+            asyncio.create_task(self.retype_last())
+            return self.text(HTTPStatus.OK, "retyping\n")
+        if path == "/restore":
+            if self.listening:
+                return self.text(HTTPStatus.CONFLICT, "busy recording\n")
+            if self.restoring:
+                return self.text(HTTPStatus.CONFLICT, "already restoring\n")
+            if self.cancelled_take is None:
+                return self.text(HTTPStatus.NOT_FOUND, "nothing to restore\n")
+            asyncio.create_task(self.restore_cancelled())
+            return self.text(HTTPStatus.OK, "restoring\n")
+        if path == "/status":
+            return self.text(HTTPStatus.OK, json.dumps(self.status()) + "\n")
+        if path == "/history":
+            return self.text(HTTPStatus.OK, json.dumps(self.history) + "\n")
+        if path.startswith("/history/use/"):
+            # THE POINT OF THE WHOLE LIST: move an old transcription back into
+            # the one slot SUPER+SHIFT+R types from. It does NOT type it here.
+            # Picking a row happens with the panel open and the keyboard held by
+            # the shell, so typing at that moment would go into the panel or into
+            # whatever the focus lands on as it closes. Loading the slot and
+            # letting the existing key fire it keeps one path to the screen.
+            entry = self.history_entry(path.split("/history/use/", 1)[1])
+            if not entry:
+                return self.text(HTTPStatus.NOT_FOUND, "no such entry\n")
+            self.last_text = entry["text"]
+            if self.cancelled_take is not None:
+                self.cancelled_take["newest"] = False
+            self.save_state()
+            return self.text(HTTPStatus.OK, "loaded\n")
+        if path == "/history/clear":
+            self.history = []
+            self.save_history()
+            return self.text(HTTPStatus.OK, "cleared\n")
+        if path.startswith("/history/drop/"):
+            entry_id = path.split("/history/drop/", 1)[1]
+            if not self.history_entry(entry_id):
+                return self.text(HTTPStatus.NOT_FOUND, "no such entry\n")
+            self.history = [e for e in self.history if e.get("id") != entry_id]
+            self.save_history()
+            return self.text(HTTPStatus.OK, "dropped\n")
+        if path.startswith("/lang/"):
+            arg = path.split("/lang/", 1)[1]
+            langs = auto_langs()
+            if arg == "first":
+                arg = langs[0]
+            elif arg == "next":
+                # Every language spoken here, then auto, and round again.
+                order = [*langs, "auto"] if len(langs) > 1 else langs
+                now = "auto" if self.lang == "auto" else whisper_lang(self.lang)
+                arg = order[(order.index(now) + 1) % len(order)] if now in order else order[0]
+            elif not re.fullmatch(r"auto|[a-z]{2,3}(?:-[a-z]{2,4})?", arg, re.IGNORECASE):
+                return self.text(HTTPStatus.BAD_REQUEST, "a language code such as en, or auto\n")
+            self.lang = arg
+            self.save_state()
+            # A change mid-recording must reach the indicator at once.
+            self.emit()
+            return self.text(HTTPStatus.OK, f"{self.lang}\n")
+        if path.startswith("/phase/"):
+            # Debug affordance: force a phase so the shell's indicator can be
+            # looked at and tuned without opening the microphone. Refused while a
+            # real recording is running, so it can never desync a live session.
+            arg = path.split("/phase/", 1)[1]
+            if arg not in ("idle", "listening", "processing", "typing"):
+                return self.text(HTTPStatus.BAD_REQUEST,
+                                 "idle|listening|processing|typing\n")
+            if self.listening:
+                return self.text(HTTPStatus.CONFLICT, "busy recording\n")
+            self.set_phase(arg)
+            return self.text(HTTPStatus.OK, f"{arg}\n")
+        if path == "/rewrite":
+            # The vocabulary alone, over ?text=, for words put together from
+            # several decodes of one clip.
+            said = (parse_qs(urlsplit(request.path).query).get("text") or [""])[0]
+            return self.text(HTTPStatus.OK, json.dumps({"text": apply_vocabulary(said)}) + "\n")
+        if path.startswith("/file/"):
+            # Debug affordance, the transcription half of /phase/: run a wav that
+            # is already on disk through exactly the model, prompt and vocabulary
+            # a real dictation would use, and hand the text back over HTTP.
+            #
+            # It TYPES NOTHING. That is the point: it can be run while someone is
+            # working, it cannot steal their focus, and it is how "is this really
+            # on the GPU" and "did the prompt survive a config change" get
+            # answered without opening the microphone and saying something into
+            # whatever window happens to be in front.
+            #
+            # The path is the rest of the URL, so it keeps its leading slash:
+            #   /file//tmp/clip.wav
+            #
+            # Deliberately synchronous. It blocks the loop for the length of the
+            # transcription, which for a debug route is honest rather than a
+            # problem, and it is refused mid-recording so it can never take the
+            # model out from under a real dictation.
+            if self.listening:
+                return self.text(HTTPStatus.CONFLICT, "busy recording\n")
+            target = Path(path.split("/file/", 1)[1])
+            # ?lang=auto (or en, ja, ...) overrides the dictation's language for
+            # this file only, and ?langs=en,ja limits what auto may pick.
+            query = parse_qs(urlsplit(request.path).query)
+            file_lang = (query.get("lang") or [None])[0]
+            file_langs = [l.strip() for l in (query.get("langs") or [""])[0].split(",") if l.strip()] or None
+            # For a caller that puts a clip of two languages together itself:
+            # &start=&end= take a part of the file, &words=1 adds each word's
+            # time and probability, ?pieces=1 answers the stretches between
+            # pauses and ?detect=en,ja how likely each language is.
+            detect = [l.strip() for l in (query.get("detect") or [""])[0].split(",") if l.strip()]
+            try:
+                part = [float((query.get(k) or ["0"])[0] or 0) for k in ("start", "end")]
+            except ValueError:
+                return self.text(HTTPStatus.BAD_REQUEST, "start and end are seconds\n")
+            try:
+                with wave.open(str(target), "rb") as w:
+                    if (w.getnchannels(), w.getsampwidth(), w.getframerate()) != (1, 2, SAMPLE_RATE):
+                        return self.text(
+                            HTTPStatus.BAD_REQUEST,
+                            f"need mono s16 {SAMPLE_RATE}Hz, got "
+                            f"{w.getnchannels()}ch {w.getsampwidth()*8}bit {w.getframerate()}Hz\n")
+                    raw = w.readframes(w.getnframes())
+            except Exception as e:
+                return self.text(HTTPStatus.BAD_REQUEST, f"cannot read {target}: {e}\n")
+            if part[0] > 0 or part[1] > 0:
+                first, last = (max(0, int(x * SAMPLE_RATE)) * 2 for x in part)
+                raw = raw[first:last or None]
+            if query.get("pieces") or detect or query.get("words"):
+                if self.model is None:
+                    return self.text(HTTPStatus.SERVICE_UNAVAILABLE, "the model is still loading\n")
+                try:
+                    if query.get("pieces"):
+                        answer = {"pieces": self.stretches(raw)}
+                    elif detect:
+                        answer = {"languages": self.languages(raw, detect)}
+                    else:
+                        answer = self.hear(raw, file_lang or "en", max(0.0, part[0]))
+                except Exception as e:
+                    return self.text(HTTPStatus.INTERNAL_SERVER_ERROR, f"transcribe failed: {e}\n")
+                return self.text(HTTPStatus.OK, json.dumps(answer) + "\n")
+            t0 = time.monotonic()
+            try:
+                text = self.transcribe(raw, lang=file_lang, langs=file_langs)
+            except Exception as e:
+                return self.text(HTTPStatus.INTERNAL_SERVER_ERROR, f"transcribe failed: {e}\n")
+            elapsed = time.monotonic() - t0
+            duration = len(raw) / 2 / SAMPLE_RATE
+            log(f"/file {target}: {duration:.1f}s audio -> {elapsed:.2f}s "
+                f"({duration/elapsed:.1f}x realtime)")
+            return self.text(HTTPStatus.OK, json.dumps({
+                "file": str(target),
+                "audio_seconds": round(duration, 2),
+                "transcribe_seconds": round(elapsed, 2),
+                "realtime_factor": round(duration / elapsed, 1),
+                "device": WHISPER_DEVICE,
+                "compute": WHISPER_COMPUTE,
+                "model": WHISPER_MODEL,
+                "text": text,
+            }) + "\n")
+        if path == "/quit":
+            asyncio.get_running_loop().call_later(0.1, self.shutdown)
+            return self.text(HTTPStatus.OK, "bye\n")
+
+        return self.text(HTTPStatus.NOT_FOUND, "no\n")
+
+    def cancel_request(self, request) -> Response:
+        """/cancel?by=escape|island|cli&caller=...: every cancel says who asked.
+
+        by=escape is the ESC bind, and it is only obeyed when a real keyboard
+        pressed Escape (see EscapeWitness). Anything else is someone choosing
+        to cancel (the island's button, a typed `voice cancel`) and is obeyed.
+        """
+        query = parse_qs(urlsplit(request.path).query)
+        by = re.sub(r"[^\w.-]", "", (query.get("by") or ["unknown"])[0])[:32] or "unknown"
+        caller = re.sub(r"[^\w ./:-]", "", (query.get("caller") or [""])[0])[:80]
+        who = by + (f" (from {caller})" if caller else "")
+        if not self.listening and (self.phase != "processing" or self.restoring):
+            log(f"cancel asked by {who}: nothing to cancel")
+            return self.text(HTTPStatus.CONFLICT, "nothing to cancel\n")
+        if by == "escape":
+            seen = self.escape.pressed_within(ESC_PROOF_SECONDS)
+            if seen is False:
+                log(f"cancel REFUSED, asked by {who}: the ESC bind fired but no keyboard "
+                    f"pressed Escape (a synthetic key such as wtype's); still recording")
+                return self.text(HTTPStatus.PRECONDITION_FAILED, "refused: no real Escape press\n")
+            if seen is None:
+                log(f"cancel asked by {who}: no keyboard readable to check the Escape, obeying")
+        if not self.begin_cancel(who):
+            return self.text(HTTPStatus.CONFLICT, "nothing to cancel\n")
+        return self.text(HTTPStatus.OK, "cancelled\n")
+
+    def api(self, path, request):
+        """What the Voice app (app/) and the launcher plugin call. The websocket
+        server reads no request bodies, so a save carries its JSON in ?d=."""
+        query = parse_qs(urlsplit(request.path).query)
+        if path == "/api/settings":
+            return self.json_reply(gmedia.load_settings())
+        if path == "/api/settings/save":
+            try:
+                saved = gmedia.save_settings(json.loads(query.get("d", ["{}"])[0]))
+            except (ValueError, OSError) as e:
+                return self.text(HTTPStatus.BAD_REQUEST, f"{e}\n")
+            return self.json_reply(saved)
+        for name, load, save in (("snippets", commands.snippets, commands.save_snippets),
+                                 ("rewrites", commands.rewrites, commands.save_rewrites)):
+            if path == f"/api/{name}":
+                return self.json_reply(load())
+            if path == f"/api/{name}/save":
+                try:
+                    return self.json_reply(save(json.loads(query.get("d", ["[]"])[0])))
+                except (ValueError, OSError, AttributeError, KeyError, TypeError) as e:
+                    return self.text(HTTPStatus.BAD_REQUEST, f"{e}\n")
+        if path == "/api/history":
+            return self.json_reply(self.history)
+        if path == "/api/stats":
+            # Built ahead on a thread by count(); a cold one takes under a second.
+            import speechstats
+            days = (query.get("days") or [""])[0]
+            return self.json_reply(speechstats.summary(int(days) if days.isdigit() else None))
+        if path.startswith("/api/learned"):
+            import learn
+            arg = {k: v[0] for k, v in query.items()}
+            action = path[len("/api/learned"):].strip("/")
+            try:
+                if action == "add":
+                    learn.add(arg["heard"], arg["meant"])
+                elif action in ("remove", "reject", "activate"):
+                    getattr(learn, action)(arg["id"])
+                elif action:
+                    return self.text(HTTPStatus.NOT_FOUND, "no\n")
+                return self.json_reply(learn.list_entries())
+            except (KeyError, ValueError, OSError) as e:
+                return self.text(HTTPStatus.BAD_REQUEST, f"{e}\n")
+        if path == "/api/microphones":
+            return self.json_reply(microphones())
+        if path == "/api/media":
+            snap = gmedia.snapshot()
+            snap["holding"] = sorted({op["id"] for op in self.media.holding()})
+            snap["phase"] = self.phase
+            return self.json_reply(snap)
+        if path == "/api/media/try":
+            # Do to the sound what a dictation would, for a few seconds, so a
+            # setting can be heard without dictating anything (the app's Hold to try).
+            if self.listening or self.phase != "idle":
+                return self.text(HTTPStatus.CONFLICT, "busy dictating\n")
+            try:
+                seconds = min(10.0, max(1.0, float(query.get("s", ["3"])[0])))
+            except ValueError:
+                seconds = 3.0
+            if self.media_try:
+                self.media_try.cancel()
+            self.media.hold()
+            self.media_try = asyncio.get_running_loop().call_later(seconds, self.end_media_try)
+            return self.json_reply({"seconds": seconds})
+        if path == "/api/media/release":
+            # The end of a "try it": only that, never a running dictation's hold.
+            if self.media_try and not self.listening:
+                self.media_try.cancel()
+                self.media_try = None
+                self.media.release()
+            return self.json_reply({"released": True})
+        return self.text(HTTPStatus.NOT_FOUND, "no\n")
+
+    def end_media_try(self):
+        self.media_try = None
+        self.media.release()
+
+    @classmethod
+    def json_reply(cls, data) -> Response:
+        raw = (json.dumps(data) + "\n").encode()
+        return Response(200, "OK", Headers({"Content-Type": "application/json",
+                                            "Content-Length": str(len(raw)),
+                                            "Cache-Control": "no-store"}), raw)
+
+    @staticmethod
+    def text(status, body: str) -> Response:
+        raw = body.encode()
+        return Response(
+            status.value, status.phrase,
+            Headers({"Content-Type": "text/plain; charset=utf-8",
+                     "Content-Length": str(len(raw))}),
+            raw,
+        )
+
+    def shutdown(self):
+        """SIGTERM, SIGINT and /quit. Never exits with a dictation in hand.
+
+        The recording lives only in self.audio until the key comes up, so a
+        restart mid-dictation used to throw away everything said so far, with
+        no clip and no history row. Now a busy
+        daemon finishes the dictation first: saves the clip, transcribes it,
+        and puts it in the history and last_text, where the retype key finds
+        it after the restart. It is not typed, because the user may still be
+        talking. A second signal exits at once.
+        """
+        busy = self.listening or self.phase in ("processing", "typing")
+        if busy and not self.rescuing:
+            self.rescuing = True
+            # Tells the shell to take its cancel button away: a dictation in
+            # rescue is being saved, not thrown away.
+            self.emit()
+            asyncio.ensure_future(self.rescue_then_exit())
+            return
+        self.exit_now()
+
+    async def rescue_then_exit(self):
+        try:
+            if self.listening:
+                log("shutdown mid-dictation: saving it before exiting")
+                self.listening = False
+                streaming, self.streaming = self.streaming, False
+                await asyncio.to_thread(self.stop_recording)
+                self.media.release()
+                if streaming:
+                    text, _tail = await self.finish_stream()
+                else:
+                    text = await asyncio.to_thread(self.transcribe)
+                log(f"rescued from shutdown: {text!r}")
+                if text:
+                    self.last_text = text
+                    self.save_state()
+                    self.remember(text)
+            else:
+                # Released already: the stop path is transcribing or typing it.
+                # Let that finish, it is seconds at most.
+                log(f"shutdown while {self.phase}: letting it finish")
+                for _ in range(300):
+                    if self.phase == "idle":
+                        break
+                    await asyncio.sleep(0.1)
+        except Exception as e:
+            log("could not save the dictation on shutdown:", e)
+        self.exit_now()
+
+    def exit_now(self):
+        if self.recorder and self.recorder.poll() is None:
+            self.recorder.kill()
+        # os._exit does not wait for threads, and a clip half written is a
+        # cancelled dictation that cannot be restored.
+        for t in self.clip_threads:
+            t.join(timeout=10)
+        self.media.release_now()
+        EVENT_SOCK.unlink(missing_ok=True)
+        os._exit(0)
+
+
+def user_patterns(path) -> list:
+    """A user-editable list of class regexes, reread every time it is consulted.
+
+    Cheap (a few lines off a warm page cache) and reread on purpose: the whole
+    point of these files is fixing a window that just swallowed a paste, and
+    having to restart the daemon to test a pattern would make that a much longer
+    loop than it needs to be.
+    """
+    try:
+        raw = path.read_text()
+    except OSError:
+        return []
+    out = []
+    for line in raw.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        try:
+            out.append(re.compile(line, re.IGNORECASE))
+        except re.error as e:
+            log(f"{path}: ignoring bad pattern {line!r}:", e)
+    return out
+
+
+def class_matches(window: dict, patterns, path):
+    """Does this window match one of these patterns? Returns the one that did.
+
+    The built-in patterns are matched against class and initialClass only. The
+    user file also gets the title, because a title is a sentence and a pattern
+    loose enough to be useful against one is far too loose to apply to every
+    window by default.
+    """
+    cls = str(window.get("class") or "")
+    initial = str(window.get("initialClass") or "")
+    title = str(window.get("title") or "")
+    for pattern in patterns:
+        if re.search(pattern, cls, re.IGNORECASE) or re.search(pattern, initial, re.IGNORECASE):
+            return pattern
+    for pattern in user_patterns(path):
+        if pattern.search(cls) or pattern.search(initial) or pattern.search(title):
+            return f"{pattern.pattern} (from {path.name})"
+    return None
+
+
+def steam_game(pid) -> bool:
+    """Does this process think it is a Steam game?
+
+    The one identifier a window cannot get wrong, because it is Steam's own and
+    is set before the game chooses what to call itself. Unreadable /proc means
+    the process is gone or not ours, which is not a game as far as this is
+    concerned.
+    """
+    try:
+        return bool(STEAM_APP_ENV.search(Path(f"/proc/{int(pid)}/environ").read_bytes()))
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def wants_typing(window: dict) -> bool:
+    """Should this window be typed into instead of pasted into?
+
+    THE TWO WAYS TEXT GETS ON SCREEN ARE NOT INTERCHANGEABLE, and which one is
+    right is a property of the window receiving it:
+
+      - A paste is one keystroke no matter how long the text is. It carries
+        every space and accent exactly, it is instant, and it is what nearly
+        everything should get.
+      - A game usually cannot take it. It reads the keyboard rather than the
+        clipboard - often through SDL or raw evdev, frequently with Ctrl+V bound
+        to something of its own - so a paste arrives as a keypress the game does
+        something else with, or as nothing at all, and the sentence is gone.
+
+    So: paste by default, and synthesise keystrokes for the windows that need
+    them. Being wrong in the two directions costs very different amounts, which
+    is why the test leans the way it does. A false positive types into something
+    that would have accepted a paste: slower, still correct. A false negative
+    pastes into a game: nothing appears and the words are lost.
+    """
+    if not window:
+        return False
+    hit = class_matches(window, GAME_CLASS_PATTERNS, TYPE_CLASSES_FILE)
+    if hit:
+        log(f"typing: {window.get('class')!r} matches {hit!r}")
+        return True
+    if steam_game(window.get("pid")):
+        log(f"typing: {window.get('class')!r} is a Steam game")
+        return True
+    return False
+
+
+def wants_shift(window: dict) -> bool:
+    """Does this window paste on Ctrl+SHIFT+V rather than Ctrl+V?
+
+    See TERMINAL_CLASS_PATTERNS for why a terminal is its own case. Getting this
+    wrong is not a degraded paste, it is no paste at all and no error either.
+    """
+    if not window:
+        return False
+    hit = class_matches(window, TERMINAL_CLASS_PATTERNS, PASTE_SHIFT_FILE)
+    if hit:
+        log(f"ctrl+shift+v: {window.get('class')!r} matches {hit!r}")
+        return True
+    return False
+
+
+def paste_chords(shift: bool):
+    """The two ways to send a paste, in the order they are tried.
+
+    The keycodes are the kernel's own: 29 leftctrl, 42 leftshift, 47 v."""
+    if shift:
+        return (["wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"],
+                ["ydotool", "key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"])
+    return (["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"],
+            ["ydotool", "key", "29:1", "47:1", "47:0", "29:0"])
+
+
+def fix_wayland_display():
+    """Point WAYLAND_DISPLAY at a socket that actually exists.
+
+    CALLED BEFORE EVERY PASTE, not once at startup. It used to run only in
+    main(), and that lost a race it could not win: systemd reaches
+    graphical-session.target and starts this unit while Hyprland is still coming
+    up, so the scan below ran SEVEN SECONDS before wayland-1 existed, found
+    nothing, warned, and gave up. The compositor then appeared and every
+    transcription for the rest of the session was recognised perfectly and
+    pasted nowhere. Resolving at the moment of use costs one stat when the
+    display is already good and closes both that race and the mid-session
+    compositor restart the note below describes.
+
+    Everything this daemon does at the END of a dictation goes through the
+    compositor: wtype to type the text, wl-copy for the fallback. Both take the
+    display from the environment, and systemd hands us the user manager's
+    environment, which can be STALE. It is set once when the session starts and
+    is not corrected if the compositor comes back on a different socket, so a
+    daemon restarted later inherits a name with nothing behind it.
+
+    The failure is nasty because it is silent and one-sided: audio, VAD and
+    transcription all work perfectly and the log shows the right text, but wtype
+    and then wl-copy both fail and nothing reaches the screen. It reads as
+    "dictation is broken" when in fact only the last inch is.
+
+    Seen for real: the manager still said wayland-2 while Hyprland was on
+    wayland-1, so every transcription after a restart went nowhere.
+    """
+    rt = os.environ.get("XDG_RUNTIME_DIR")
+    if not rt:
+        return
+    rt = Path(rt)
+
+    current = os.environ.get("WAYLAND_DISPLAY", "")
+    # An absolute WAYLAND_DISPLAY is legal and is already a full path.
+    if current and (Path(current) if current.startswith("/") else rt / current).is_socket():
+        return
+
+    live = sorted(p for p in rt.glob("wayland-*")
+                  if not p.name.endswith(".lock") and p.is_socket())
+    if not live:
+        # Not fatal and not remembered: this runs again on the next paste, and
+        # by then the compositor may well be up.
+        log(f"WARNING: WAYLAND_DISPLAY={current!r} is dead and no wayland socket "
+            f"was found in {rt}; this paste will fail")
+        return
+
+    os.environ["WAYLAND_DISPLAY"] = live[0].name
+    log(f"WAYLAND_DISPLAY was {current!r}, which has no socket; using {live[0].name}")
+
+
+async def main():
+    # What somebody said is nobody else's to read.
+    os.umask(0o077)
+    SHARE.mkdir(parents=True, exist_ok=True)
+    fix_wayland_display()
+    d = Daemon()
+
+    loop = asyncio.get_running_loop()
+    d.loop = loop
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, d.shutdown)
+
+    # A stale socket file from a killed daemon would make bind() fail, and the
+    # path is single-owner, so removing it is the correct recovery rather than
+    # something to be careful about.
+    EVENT_SOCK.unlink(missing_ok=True)
+    events = await asyncio.start_unix_server(d.event_client, path=str(EVENT_SOCK))
+
+    async def no_websocket(ws):
+        await ws.close()
+
+    async with serve(no_websocket, BIND_HOST, PORT, process_request=d.process_request):
+        log(f"listening on http://{BIND_HOST}:{PORT}, events on {EVENT_SOCK}, language {d.lang}")
+        log(f"model={WHISPER_MODEL} device={WHISPER_DEVICE} compute={WHISPER_COMPUTE} "
+            f"vocabulary={voicerules.VOCAB_FILE} ({len(voicerules.vocabulary()[1])} rewrite rules)")
+        threading.Thread(target=field.warm, daemon=True).start()
+        # A meeting cut short by a crash or a power cut is finished now.
+        threading.Thread(target=d.run_tool, args=("meetings.py", "recover"), daemon=True).start()
+        if gmedia.load_settings()["cleanup"]["level"] != "none":
+            threading.Thread(target=polish.warm, daemon=True).start()
+        d.preload_model()
+        async with events:
+            await asyncio.Future()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -1,0 +1,8 @@
+# [window title] what Whisper wrote => what is typed
+# These run against the shared rules only. Your own go in ~/.config/gvoice/tests.txt.
+
+So that is the plan. Thank you for watching. => So that is the plan.
+Thank you for watching. =>
+Thank you for watching? => Thank you for watching?
+Thank you. => Thank you.
+Send it to Alex. I'll see you in the next video. Bye. => Send it to Alex.

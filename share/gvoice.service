@@ -1,0 +1,19 @@
+# Installed by hey-voice.
+[Unit]
+Description=Voice dictation
+After=graphical-session.target
+PartOf=graphical-session.target
+# Never stop trying: a unit left failed is dictation silently gone.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=@ENGINE@/voice-daemon
+EnvironmentFile=-%h/.config/gvoice/env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=2
+# The first start fetches the Python packages.
+TimeoutStartSec=300
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,18 @@
+# Installed by hey-voice.
+[Unit]
+Description=The local language model that cleans up dictation
+
+[Service]
+ExecStart=@OLLAMA@ serve
+Environment=OLLAMA_HOST=127.0.0.1:11435
+Environment=OLLAMA_MODELS=%h/.local/share/voice-llm
+Environment=OLLAMA_MAX_LOADED_MODELS=1
+Environment=OLLAMA_NUM_PARALLEL=1
+Environment=OLLAMA_FLASH_ATTENTION=1
+Environment=OLLAMA_KV_CACHE_TYPE=q8_0
+Environment=OLLAMA_NO_CLOUD=1
+MemorySwapMax=0
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

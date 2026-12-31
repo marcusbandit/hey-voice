@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Voice
+Comment=Your speech, your words and how dictation behaves
+Exec=voice-settings
+Icon=audio-input-microphone
+Terminal=false
+Categories=Settings;AudioVideo;
+Keywords=dictation;gvoice;whisper;speech;statistics;history;snippets;microphone;media;pause;dim;spotify;
+StartupWMClass=dk.marcusbandit.Voice

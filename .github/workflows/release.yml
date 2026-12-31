@@ -1,0 +1,28 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    # The oldest system with a new enough GTK, so the programs run on newer ones too.
+    container: debian:trixie
+    steps:
+      - run: apt-get update && apt-get install -y git curl gh gcc pkg-config ca-certificates libgtk-4-dev libadwaita-1-dev libgtk4-layer-shell-dev
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          (cd app && cargo build --release --locked)
+          (cd indicator && cargo build --release --locked)
+      - name: Pack
+        run: |
+          git config --global --add safe.directory "$PWD"
+          mkdir dist
+          git archive --prefix=hey-voice/ HEAD | tar x -C dist
+          install -Dm755 -t dist/hey-voice/prebuilt app/target/release/voice-settings indicator/target/release/voice-indicator
+          tar czf hey-voice-linux-x86_64.tar.gz -C dist hey-voice
+      - run: gh release create "$GITHUB_REF_NAME" --generate-notes hey-voice-linux-x86_64.tar.gz
+        env:
+          GH_TOKEN: ${{ github.token }}

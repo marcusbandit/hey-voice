@@ -1,0 +1,97 @@
+#compdef voice
+
+local -a cmds
+cmds=(
+  'start:begin listening'
+  'stop:stop listening and type'
+  'cancel:stop listening and type nothing, keep the audio'
+  'toggle:start listening, or stop and type'
+  'key:what the dictation key runs'
+  'stream:type as you speak'
+  'command:say what to do with the selected text'
+  'undo:swap the last dictation for the words as heard'
+  'meeting:record a meeting and get it written down'
+  'pad:the scratchpad'
+  'rewrite:run a saved rewrite on the selected text'
+  'retype:type the last transcription again'
+  'restore:finish and type the last cancelled dictation'
+  'status:show model, device and language'
+  'history:list past transcriptions'
+  'use:make a transcription what retype types'
+  'drop:forget one transcription or all'
+  'file:transcribe a wav and print it'
+  'option:set output, microphone or cleanup'
+  'lang:set the language'
+  'cycle:next language'
+  'languages:show or set the languages you speak'
+  'check:look for what is missing'
+  'phase:print the daemon phase'
+  'up:start the daemon'
+  'down:stop the daemon'
+  'restart:restart the daemon'
+  'logs:follow the daemon log'
+  'daemon:run the daemon in the foreground'
+  'help:show usage'
+)
+
+if (( CURRENT == 2 )); then
+  _describe command cmds
+  return
+fi
+
+local history=${GVOICE_HOME:-$HOME/.local/share/gvoice}/history.json
+
+case $words[2] in
+  drop)
+    (( CURRENT == 3 )) && compadd all ${(f)"$(jq -r '.[].id' $history 2>/dev/null)"} ;;
+  use)
+    (( CURRENT == 3 )) && compadd ${(f)"$(jq -r '.[].id' $history 2>/dev/null)"} ;;
+  option)
+    if (( CURRENT == 3 )); then
+      compadd output microphone cleanup
+    elif [[ $words[3] == cleanup ]]; then
+      compadd none light medium high
+    elif [[ $words[3] == output ]]; then
+      compadd auto type paste copy
+    elif [[ $words[3] == microphone ]]; then
+      compadd default ${(f)"$(pactl list short sources 2>/dev/null | cut -f2)"}
+    fi ;;
+  meeting)
+    local share=${GVOICE_HOME:-$HOME/.local/share/gvoice}/meetings
+    if (( CURRENT == 3 )); then
+      compadd start stop status list show search ask rename delete summarise recover
+    elif [[ $words[CURRENT] == -* ]]; then
+      case $words[3] in
+        start) compadd -- --title --mic --sink --json ;;
+        stop) compadd -- --wait --json ;;
+        delete) compadd -- --yes --json ;;
+        *) compadd -- --json ;;
+      esac
+    elif (( CURRENT == 4 )) && [[ $words[3] == (show|rename|delete|summarise) ]]; then
+      compadd -- $share/*(N/:t)
+    fi ;;
+  pad)
+    local share=${GVOICE_HOME:-$HOME/.local/share/gvoice}/scratchpad
+    if (( CURRENT == 3 )); then
+      compadd list get create update delete search history restore reindex
+    elif [[ $words[CURRENT] == -* ]]; then
+      [[ $words[3] == update ]] && compadd -- --append
+      compadd -- --json
+    elif (( CURRENT == 4 )) && [[ $words[3] == (get|update|delete|history|restore) ]]; then
+      compadd -- $share/*.md(N:t:r)
+    fi ;;
+  rewrite)
+    (( CURRENT == 3 )) && compadd ${(f)"$(jq -r '.[].name' ${GVOICE_CONFIG:-$HOME/.config/gvoice}/rewrites.json 2>/dev/null || print -l Polish Shorter 'Bullet points' Prompt)"} ;;
+  key)
+    (( CURRENT == 3 )) && compadd stream command ;;
+  lang)
+    (( CURRENT == 3 )) && compadd auto ${="$(voice languages 2>/dev/null)"} ;;
+  file)
+    _files ;;
+  cancel)
+    if (( CURRENT == 3 )); then
+      compadd -- --from
+    elif (( CURRENT == 4 )) && [[ $words[3] == --from ]]; then
+      compadd escape indicator cli
+    fi ;;
+esac

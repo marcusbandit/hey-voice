@@ -1,0 +1,31 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends jq shellcheck hunspell-en-us ffmpeg
+      - run: shellcheck -S warning -e SC1090,SC2046 engine/voice install.sh uninstall.sh
+      - run: engine/check
+  programs:
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: dnf install -y cargo gcc gtk4-devel libadwaita-devel gtk4-layer-shell-devel
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            app
+            indicator
+      - run: cargo test --locked
+        working-directory: app
+      - run: cargo test --locked
+        working-directory: indicator
