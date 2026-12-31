@@ -352,9 +352,18 @@ def recorder(m):
                                 stderr=subprocess.DEVNULL)
 
     def size(name="mic"):
-        return (where / f"{name}.s16").stat().st_size / 2 / 16000
+        try:
+            return (where / f"{name}.s16").stat().st_size / 2 / 16000
+        except FileNotFoundError:
+            return 0
+
+    def heard(seconds):
+        """Wait for both files to be this long: a busy computer starts Python slowly."""
+        until = time.monotonic() + 15
+        while min(size(), size("others")) < seconds and time.monotonic() < until:
+            time.sleep(0.02)
     p = spawn()
-    time.sleep(1.5)
+    heard(1)
     s = m.status()
     check("status while recording", (s["recording"], s["id"], s["title"]), (True, mid, "x"))
     p.kill()
@@ -364,6 +373,7 @@ def recorder(m):
     check("and is not recording any more", m.status()["recording"], False)
     time.sleep(1.2)
     p = spawn()
+    heard(before + 1.2)
     time.sleep(1)
     p.send_signal(signal.SIGTERM)
     check("stops when told", p.wait(8), 0)

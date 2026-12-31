@@ -60,7 +60,10 @@ ask() {
 [ "$(id -u)" != 0 ] || die "run this as yourself, not as root"
 have systemctl || die "systemd is needed"
 # Something else with the same name is not ours to replace.
-for unit in gvoice voice-indicator voice-llm; do
+units=gvoice
+[ "$INDICATOR" = 0 ] || units="$units voice-indicator"
+[ "$CLEANUP" != yes ] || units="$units voice-llm"
+for unit in $units; do
     f="$UNITS/$unit.service"
     if [ -e "$f" ] && [ "$(head -n 1 "$f")" != "$MARK" ]; then die "$f is not from this installer, move it away first"; fi
 done
