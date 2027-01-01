@@ -185,7 +185,10 @@ if [ ! -e "$ENVFILE" ] || [ -n "$MODEL" ]; then
     vram=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -n 1 || true)
     case "$vram" in ''|*[!0-9]*) vram=0 ;; esac
     if [ "$vram" -ge 4000 ]; then
-        device=cuda; compute=int8_float16
+        device=cuda; compute=int8_float32
+        # Half precision needs compute capability 7 (Volta). On an older card the model does not load with it.
+        cap=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | sort -n | head -n 1 || true)
+        case "${cap%%.*}" in ''|*[!0-9]*) ;; *) [ "${cap%%.*}" -lt 7 ] || compute=int8_float16 ;; esac
     fi
     if [ -z "$MODEL" ]; then
         memory=$(awk '/MemTotal/ {print int($2 / 1048576)}' /proc/meminfo)
