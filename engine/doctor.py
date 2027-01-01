@@ -61,13 +61,16 @@ def main():
             now.get("last_error") or "still loading, or see voice logs")
     level = media.load_settings()["cleanup"]["level"]
     if level != "none":
+        import meetings
         import polish
+        # The daemon gets its model from the env file, which this shell has not read.
+        model = os.environ.get("GVOICE_POLISH_MODEL") or meetings._daemon_env().get("GVOICE_POLISH_MODEL") or polish.MODEL
         try:
             with urllib.request.urlopen(polish.URL + "/api/tags", timeout=3) as r:
-                here = any(polish.MODEL in (m.get("name"), m.get("model")) for m in json.load(r).get("models") or [])
+                here = any(model in (m.get("name"), m.get("model")) for m in json.load(r).get("models") or [])
         except (OSError, ValueError):
             here = False
-        say(here, f"the cleanup model ({polish.MODEL})",
+        say(here, f"the cleanup model ({model})",
             "only fillers and stutters are removed without it: ./install.sh --cleanup", needed=False)
     unit = subprocess.run(["systemctl", "--user", "is-enabled", "gvoice.service"], capture_output=True, text=True).stdout.strip()
     say(unit == "enabled", "starts when you log in", "systemctl --user enable gvoice", needed=False)
